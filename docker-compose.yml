@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:16-alpine
+    container_name: stockflow-postgres
     environment:
       POSTGRES_USER: stockflow
       POSTGRES_PASSWORD: stockflow
@@ -8,37 +9,115 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - stockflow-data:/var/lib/postgresql/data
+      - stockflow-postgres-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U stockflow -d stockflow"]
       interval: 5s
       timeout: 5s
       retries: 10
+    restart: unless-stopped
+    networks:
+      - stockflow-net
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: stockflow-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: stockflow
+      RABBITMQ_DEFAULT_PASS: stockflow
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - stockflow-rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+    networks:
+      - stockflow-net
 
   api:
     build:
       context: .
       dockerfile: src/StockFlow.Api/Dockerfile
+    container_name: stockflow-api
     environment:
       ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: http://+:5000
+      UseInMemoryDatabase: "false"
       ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=stockflow;Username=stockflow;Password=stockflow"
+      RabbitMq__Enabled: "true"
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__Username: stockflow
+      RabbitMq__Password: stockflow
+      RabbitMq__VirtualHost: "/"
+      RabbitMq__Exchange: stockflow.events
+      RabbitMq__DeadLetterExchange: stockflow.dlx
+      RabbitMq__DeadLetterQueue: stockflow.dlq
+      RabbitMq__OutboxPollingIntervalMs: "3000"
+      Checkout__ReservationTimeoutMinutes: "60"
       # Demo only — override with a real secret in production.
+      Jwt__Issuer: StockFlow
+      Jwt__Audience: StockFlow
+      Jwt__ExpiresMinutes: "60"
+      Jwt__RefreshTokenExpirationDays: "7"
       Jwt__Secret: "dev-only-secret-change-me-in-production-0123456789abcdef"
+      Cors__AllowedOrigins__0: http://localhost:3000
+      Cors__AllowedOrigins__1: http://localhost:5173
     ports:
       - "5000:5000"
+    volumes:
+      - stockflow-uploads:/app/uploads
     depends_on:
       postgres:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/5000 && printf 'GET /api/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200'"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - stockflow-net
 
   frontend:
     build:
       context: ./frontend
       args:
         VITE_API_URL: http://localhost:5000
+    container_name: stockflow-frontend
     ports:
       - "3000:80"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:80/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - stockflow-net
 
 volumes:
-  stockflow-data:
+  stockflow-postgres-data:
+  stockflow-rabbitmq-data:
+  stockflow-uploads:
+
+networks:
+  stockflow-net:
+    driver: bridge
