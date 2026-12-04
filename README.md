@@ -53,27 +53,117 @@
 
 ## Event-Driven Architecture / Arquitetura Orientada a Eventos
 
+### System Architecture Diagram / Desenho Arquitetural do Sistema
+
+```mermaid
+flowchart TB
+    subgraph Client["Frontend — React 19 + TypeScript + Vite 8 (Nginx :3000)"]
+        direction LR
+        StoreUI["Public Storefront & Product Detail\n(Guest + Customer Portal)"]
+        CartStore["Cart Storage\n(Guest Cart → Merged on Login;\nZero Stock Allocation)"]
+        ProdCache["Frontend Product Cache\n(Per-Page & Per-Product,\n60s TTL + sessionStorage)"]
+        AdminUI["Admin Portal\n(Dashboard, Products/Images,\nOrders, Users & Settings,\nEvents, Health Check)"]
+        SignalRClient["SignalR Client\n(@microsoft/signalr WS)"]
+    end
+
+    subgraph Api["Backend — ASP.NET Core 8 Clean Architecture (:5000)"]
+        direction TB
+        Controllers["StockFlow.Api\nControllers + RBAC (Public / Auth / Admin)\nJWT + Refresh Token Rotation\nStatic /uploads + Health Diagnostics"]
+        Hub["SignalR Hub\n(/hubs/stockflow)"]
+        AppLayer["StockFlow.Application\nProduct, Category, Order, Checkout,\nUserManagement, Dashboard, EventProcessing"]
+        DomainLayer["StockFlow.Domain\nAggregates: Product, Category, Order,\nUser, RefreshToken, SystemSetting\n19 Strongly-Typed Domain Events"]
+        subgraph Workers["StockFlow.Infrastructure — Background Workers"]
+            OutboxWorker["OutboxPublisherWorker\n(OutboxSignal + Publisher Confirms)"]
+            ConsumerWorker["RabbitMqConsumerWorker\n(4 Durable Queues, Ack/Nack)"]
+            ExpiryWorker["ReservationExpirationWorker\n(Releases Expired Payment Holds)"]
+        end
+    end
+
+    subgraph Storage["Data & File Persistence"]
+        Postgres[("PostgreSQL 16 (:5432)\nEF Core Migrations (v1 + v2)\nUsers, RefreshTokens, Categories,\nProducts (ImageUrl, ReservedQty),\nOrders, SystemSettings, OutboxMessages,\nEventLogs, StockAlerts, DashboardSnapshots")]
+        Uploads[("Docker Volume\nstockflow-uploads\n(/app/uploads)")]
+    end
+
+    subgraph Broker["Messaging — RabbitMQ 3.13 (:5672 / UI :15672)"]
+        Exchange["Topic Exchange\nstockflow.events"]
+        QAudit["stockflow.audit.queue (#)"]
+        QAlerts["stockflow.alerts.queue\n(stock.low, restored, released, product.*)"]
+        QOrders["stockflow.orders.queue\n(order.#, checkout.#, payment.#)"]
+        QDash["stockflow.dashboard.queue\n(product.#, stock.#, order.#, checkout.#, payment.#)"]
+        DLX["Dead-Letter Exchange\nstockflow.dlx → stockflow.dlq"]
+    end
+
+    StoreUI --> ProdCache
+    StoreUI --> CartStore
+    StoreUI -->|"Public HTTP/JSON"| Controllers
+    AdminUI -->|"Authenticated Admin HTTP/JSON"| Controllers
+    Controllers --> AppLayer --> DomainLayer
+    Controllers -->|"Image Upload / Static"| Uploads
+    AppLayer -->|"Atomic Tx (Entities + Outbox)"| Postgres
+    Controllers -.->|"pg_stat_activity & max_connections"| Postgres
+    Controllers -.->|"AMQP QueueDeclarePassive"| Broker
+
+    OutboxWorker -->|"Poll / Signal"| Postgres
+    OutboxWorker -->|"Publish (Confirm)"| Exchange
+    ExpiryWorker -->|"Sweep Expired Holds"| Postgres
+
+    Exchange --> QAudit
+    Exchange --> QAlerts
+    Exchange --> QOrders
+    Exchange --> QDash
+    QAudit -.->|"BasicNack"| DLX
+    QAlerts -.->|"BasicNack"| DLX
+    QOrders -.->|"BasicNack"| DLX
+    QDash -.->|"BasicNack"| DLX
+
+    QAudit --> ConsumerWorker
+    QAlerts --> ConsumerWorker
+    QOrders --> ConsumerWorker
+    QDash --> ConsumerWorker
+
+    ConsumerWorker -->|"Audit Logs, Alerts, Snapshot"| Postgres
+    ConsumerWorker -->|"EventReceived, AlertUpdated,\nDashboardUpdated"| Hub
+    Hub -->|"WebSockets Push"| SignalRClient
+    SignalRClient -.->|"Auto-Invalidate Cache\n& Live UI Refresh"| ProdCache
+    SignalRClient -.->|"Live Dashboard / Events"| AdminUI
 ```
-┌────────────────┐  HTTP + SignalR WS  ┌───────────────────────────────────────────────────┐
-│   React + TS   │ ◄─────────────────► │  StockFlow.Api (Controllers, SignalR, RBAC, Static│
-│ (Store + Admin │                     │                  Uploads, Health Diagnostics)     │
-│  + Page Cache) │                     │  StockFlow.Application (Services, Checkout, Events│
-└────────────────┘                     │  StockFlow.Domain (Product, Category, Order, User)│
-                                       │  StockFlow.Infrastructure (EF Migrations, Outbox, │
-                                       │                            Expiration Worker)     │
-                                       └───────────┬──────────────────────────▲────────────┘
-                                                   │ Atomic Save              │ Async Consumers
-                                                   │ (Entities + Outbox)      │ (Ack / Nack→DLQ)
-                                           ┌───────▼────────┐         ┌───────┴────────────┐
-                                           │  PostgreSQL 16 │         │    RabbitMQ 3.13   │
-                                           │ (EF Migrations,│────────►│  stockflow.events  │
-                                           │  Outbox, Logs, │ Outbox  │  (Topic Exchange)  │
-                                           │  Settings)     │ Worker  └─────────┬──────────┘
-                                           └────────────────┘                   │ Failed msgs
-                                                                      ┌─────────▼──────────┐
-                                                                      │   stockflow.dlx    │
-                                                                      │  → stockflow.dlq   │
-                                                                      └────────────────────┘
+
+### Checkout, Stock Hold & Event Flow / Fluxo de Compra, Reserva de Estoque e Eventos
+
+```mermaid
+sequenceDiagram
+    actor Visitor as Visitor / Customer
+    participant FE as React Storefront + Cache
+    participant API as StockFlow.Api + CheckoutService
+    participant DB as PostgreSQL (Entities + Outbox)
+    participant RMQ as RabbitMQ (stockflow.events)
+    participant Exp as ReservationExpirationWorker
+    participant WS as SignalR Hub (/hubs/stockflow)
+
+    Visitor->>FE: Browse products (per-page cache) & add to Guest Cart
+    Note over FE: Zero stock allocated while items are in cart
+    Visitor->>FE: Click "Log in to Complete Purchase"
+    FE->>API: POST /api/auth/login (or /register)
+    API-->>FE: JWT + Refresh Token
+    Note over FE: Guest cart automatically merged into user's cart
+    Visitor->>FE: Select PIX / Boleto / BankDeposit / CreditCard & start payment
+    FE->>API: POST /api/checkout/initiate
+    API->>DB: ReserveStock (+ReservedQuantity) + Order (AwaitingPayment, +60m) + Outbox
+    DB-->>RMQ: OutboxPublisherWorker publishes stock.reserved & checkout.initiated
+    RMQ-->>WS: Consumers log audit, update projection & push SignalR update
+    API-->>FE: Payment reference + live countdown timer
+
+    alt Customer confirms payment before timeout
+        Visitor->>FE: Click "Confirm Payment" (Gateway Placeholder)
+        FE->>API: POST /api/checkout/{id}/confirm-payment
+        API->>DB: Deduct physical stock, clear ReservedQuantity, Order=Paid + Outbox
+        DB-->>RMQ: Publish payment.confirmed, stock.deducted, order.created, order.completed, stock.low
+        RMQ-->>WS: Audit + Low-Stock Alerts + Dashboard Projection + Live SignalR push
+    else Payment window expires (default 60 min)
+        Exp->>DB: ReleaseReservedStock, Order=Expired + Outbox
+        DB-->>RMQ: Publish stock.reservation_released & checkout.expired
+        RMQ-->>WS: Audit + Alerts + Dashboard Projection + Cache invalidation
+    end
 ```
 
 ### How the Event Flow Works / Como o Fluxo de Eventos Funciona
