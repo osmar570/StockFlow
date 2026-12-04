@@ -1,22 +1,116 @@
+using StockFlow.Application.Events;
 using StockFlow.Domain.Entities;
 
 namespace StockFlow.Application;
+
+public class CategoryService
+{
+    private readonly ICategoryRepository _categories;
+    private readonly IUnitOfWork _uow;
+
+    public CategoryService(ICategoryRepository categories, IUnitOfWork uow)
+    {
+        _categories = categories;
+        _uow = uow;
+    }
+
+    public async Task<List<CategoryDto>> ListAsync(CancellationToken ct = default)
+    {
+        var list = await _categories.ListWithCountsAsync(ct);
+        return list.Select(x => CategoryDto.From(x.Category, x.ProductsCount)).ToList();
+    }
+
+    public async Task<CategoryDto> GetAsync(Guid id, CancellationToken ct = default)
+    {
+        var category = await _categories.GetByIdAsync(id, ct)
+            ?? throw new KeyNotFoundException($"Category {id} not found.");
+        return CategoryDto.From(category, category.Products.Count);
+    }
+
+    public async Task<CategoryDto> CreateAsync(CreateCategoryRequest request, CancellationToken ct = default)
+    {
+        var name = request.Name?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Category name is required.");
+        if (await _categories.GetByNameAsync(name, ct) is not null)
+            throw new InvalidOperationException($"A category named '{name}' already exists.");
+
+        var category = new Category
+        {
+            Name = name,
+            Description = request.Description?.Trim() ?? string.Empty
+        };
+        category.MarkCreated();
+
+        await _categories.AddAsync(category, ct);
+        await _uow.SaveChangesAsync(ct);
+        return CategoryDto.From(category, 0);
+    }
+
+    public async Task<CategoryDto> UpdateAsync(Guid id, UpdateCategoryRequest request, CancellationToken ct = default)
+    {
+        var name = request.Name?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Category name is required.");
+
+        var category = await _categories.GetByIdAsync(id, ct)
+            ?? throw new KeyNotFoundException($"Category {id} not found.");
+
+        var duplicate = await _categories.GetByNameAsync(name, ct);
+        if (duplicate is not null && duplicate.Id != id)
+            throw new InvalidOperationException($"A category named '{name}' already exists.");
+
+        category.UpdateDetails(name, request.Description ?? string.Empty);
+        await _categories.UpdateAsync(category, ct);
+        await _uow.SaveChangesAsync(ct);
+        return CategoryDto.From(category, category.Products.Count);
+    }
+
+    public async Task DeleteAsync(Guid id, CancellationToken ct = default)
+    {
+        var category = await _categories.GetByIdAsync(id, ct)
+            ?? throw new KeyNotFoundException($"Category {id} not found.");
+        if (await _categories.HasProductsAsync(id, ct))
+            throw new InvalidOperationException($"Category '{category.Name}' cannot be deleted because it has assigned products.");
+
+        category.MarkDeleted();
+        await _categories.DeleteAsync(category, ct);
+        await _uow.SaveChangesAsync(ct);
+    }
+}
 
 public class ProductService
 {
     private readonly IProductRepository _products;
     private readonly IUnitOfWork _uow;
+    private readonly ICategoryRepository? _categories;
 
-    public ProductService(IProductRepository products, IUnitOfWork uow)
+    public ProductService(IProductRepository products, IUnitOfWork uow, ICategoryRepository? categories = null)
     {
         _products = products;
         _uow = uow;
+        _categories = categories;
     }
 
     public async Task<List<ProductDto>> ListAsync(string? search, string? category, bool lowStockOnly, CancellationToken ct = default)
     {
         var products = await _products.ListAsync(search, category, lowStockOnly, ct);
         return products.Select(ProductDto.From).ToList();
+    }
+
+    public async Task<PagedResult<ProductDto>> ListPagedAsync(
+        string? search,
+        string? category,
+        Guid? categoryId,
+        bool lowStockOnly,
+        int page = 1,
+        int pageSize = 20,
+        CancellationToken ct = default)
+    {
+        var safePage = Math.Max(1, page);
+        var safeSize = Math.Clamp(pageSize, 1, 100);
+        var (items, total) = await _products.ListPagedAsync(search, category, categoryId, lowStockOnly, safePage, safeSize, ct);
+        return PagedResult<ProductDto>.Create(items.Select(ProductDto.From).ToList(), safePage, safeSize, total);
     }
 
     public async Task<ProductDto> GetAsync(Guid id, CancellationToken ct = default)
@@ -32,15 +126,21 @@ public class ProductService
         if (await _products.GetBySkuAsync(request.Sku, ct) is not null)
             throw new InvalidOperationException($"A product with SKU '{request.Sku}' already exists.");
 
+        var (categoryId, categoryName) = await ResolveCategoryAsync(request.CategoryId, request.Category, ct);
+
         var product = new Product
         {
             Name = request.Name.Trim(),
             Sku = request.Sku.Trim(),
-            Category = request.Category.Trim(),
+            Category = categoryName,
+            CategoryId = categoryId,
+            ImageUrl = string.IsNullOrWhiteSpace(request.ImageUrl) ? null : request.ImageUrl.Trim(),
             Price = request.Price,
             StockQuantity = request.StockQuantity,
             MinimumStock = request.MinimumStock
         };
+        product.MarkCreated();
+
         await _products.AddAsync(product, ct);
         await _uow.SaveChangesAsync(ct);
         return ProductDto.From(product);
@@ -56,13 +156,18 @@ public class ProductService
         if (other is not null && other.Id != id)
             throw new InvalidOperationException($"A product with SKU '{request.Sku}' already exists.");
 
-        product.Name = request.Name.Trim();
-        product.Sku = request.Sku.Trim();
-        product.Category = request.Category.Trim();
-        product.Price = request.Price;
-        product.StockQuantity = request.StockQuantity;
-        product.MinimumStock = request.MinimumStock;
-        product.UpdatedAt = DateTime.UtcNow;
+        var (categoryId, categoryName) = await ResolveCategoryAsync(request.CategoryId, request.Category, ct);
+
+        product.UpdateDetails(
+            request.Name,
+            request.Sku,
+            categoryName,
+            request.Price,
+            request.StockQuantity,
+            request.MinimumStock,
+            categoryId,
+            request.ImageUrl,
+            updateImage: true);
 
         await _products.UpdateAsync(product, ct);
         await _uow.SaveChangesAsync(ct);
@@ -73,8 +178,35 @@ public class ProductService
     {
         var product = await _products.GetByIdAsync(id, ct)
             ?? throw new KeyNotFoundException($"Product {id} not found.");
+        product.MarkDeleted();
         await _products.DeleteAsync(product, ct);
         await _uow.SaveChangesAsync(ct);
+    }
+
+    private async Task<(Guid? CategoryId, string CategoryName)> ResolveCategoryAsync(Guid? categoryId, string? categoryName, CancellationToken ct)
+    {
+        var trimmed = categoryName?.Trim() ?? string.Empty;
+        if (_categories is null)
+            return (categoryId, trimmed);
+
+        if (categoryId is not null)
+        {
+            var byId = await _categories.GetByIdAsync(categoryId.Value, ct)
+                ?? throw new KeyNotFoundException($"Category {categoryId} not found.");
+            return (byId.Id, byId.Name);
+        }
+
+        if (string.IsNullOrWhiteSpace(trimmed))
+            return (null, string.Empty);
+
+        var existing = await _categories.GetByNameAsync(trimmed, ct);
+        if (existing is not null)
+            return (existing.Id, existing.Name);
+
+        var created = new Category { Name = trimmed };
+        created.MarkCreated();
+        await _categories.AddAsync(created, ct);
+        return (created.Id, created.Name);
     }
 
     private static void Validate(string name, string sku, decimal price, int stock, int minimumStock)
@@ -106,6 +238,20 @@ public class OrderService
         return orders.Select(OrderDto.From).ToList();
     }
 
+    public async Task<PagedResult<OrderDto>> ListPagedAsync(
+        OrderStatus? status,
+        DateTime? from,
+        DateTime? to,
+        int page = 1,
+        int pageSize = 20,
+        CancellationToken ct = default)
+    {
+        var safePage = Math.Max(1, page);
+        var safeSize = Math.Clamp(pageSize, 1, 100);
+        var (items, total) = await _orders.ListPagedAsync(status, from, to, safePage, safeSize, ct);
+        return PagedResult<OrderDto>.Create(items.Select(OrderDto.From).ToList(), safePage, safeSize, total);
+    }
+
     public async Task<OrderDto> GetAsync(Guid id, CancellationToken ct = default)
     {
         var order = await _orders.GetByIdAsync(id, ct)
@@ -113,7 +259,7 @@ public class OrderService
         return OrderDto.From(order);
     }
 
-    /// <summary>Creates an order and deducts the ordered quantities from stock. Fails if any item lacks stock.</summary>
+    /// <summary>Creates an order, deducts stock and emits OrderCreated + StockDeducted (+ LowStockAlert) events.</summary>
     public async Task<OrderDto> CreateAsync(CreateOrderRequest request, CancellationToken ct = default)
     {
         if (request.Items is null || request.Items.Count == 0)
@@ -131,7 +277,7 @@ public class OrderService
             var product = await _products.GetByIdAsync(item.ProductId, ct)
                 ?? throw new KeyNotFoundException($"Product {item.ProductId} not found.");
 
-            product.DeductStock(item.Quantity); // throws InvalidOperationException when stock is insufficient
+            product.DeductStock(item.Quantity, order.Id);
             await _products.UpdateAsync(product, ct);
 
             order.Items.Add(new OrderItem
@@ -144,12 +290,13 @@ public class OrderService
             });
         }
 
+        order.MarkCreated();
         await _orders.AddAsync(order, ct);
         await _uow.SaveChangesAsync(ct);
         return OrderDto.From(order);
     }
 
-    /// <summary>Cancels an order and restores the ordered quantities to stock.</summary>
+    /// <summary>Cancels an order, restores stock and emits OrderCancelled + StockRestored events.</summary>
     public async Task<OrderDto> CancelAsync(Guid id, CancellationToken ct = default)
     {
         var order = await _orders.GetByIdAsync(id, ct)
@@ -161,7 +308,7 @@ public class OrderService
             var product = await _products.GetByIdAsync(item.ProductId, ct);
             if (product is not null)
             {
-                product.RestoreStock(item.Quantity);
+                product.RestoreStock(item.Quantity, order.Id);
                 await _products.UpdateAsync(product, ct);
             }
         }
@@ -186,11 +333,22 @@ public class DashboardService
 {
     private readonly IProductRepository _products;
     private readonly IOrderRepository _orders;
+    private readonly IStockAlertRepository _alerts;
+    private readonly IEventLogRepository _eventLogs;
+    private readonly IBrokerHealthChecker _brokerHealth;
 
-    public DashboardService(IProductRepository products, IOrderRepository orders)
+    public DashboardService(
+        IProductRepository products,
+        IOrderRepository orders,
+        IStockAlertRepository alerts,
+        IEventLogRepository eventLogs,
+        IBrokerHealthChecker brokerHealth)
     {
         _products = products;
         _orders = orders;
+        _alerts = alerts;
+        _eventLogs = eventLogs;
+        _brokerHealth = brokerHealth;
     }
 
     public async Task<DashboardDto> GetAsync(DateTime? from, DateTime? to, CancellationToken ct = default)
@@ -202,6 +360,46 @@ public class DashboardService
             LowStockCount: lowStock.Count,
             OrdersCount: await _orders.CountAsync(from, to, ct),
             TotalStockValue: all.Sum(p => p.Price * p.StockQuantity),
-            LowStockProducts: lowStock);
+            LowStockProducts: lowStock,
+            ActiveAlertsCount: await _alerts.CountActiveAsync(ct),
+            ProcessedEventsCount: await _eventLogs.CountAsync(ct),
+            BrokerStatus: _brokerHealth.GetStatus());
+    }
+}
+
+public class EventQueryService
+{
+    private readonly IEventLogRepository _eventLogs;
+    private readonly IStockAlertRepository _alerts;
+
+    public EventQueryService(IEventLogRepository eventLogs, IStockAlertRepository alerts)
+    {
+        _eventLogs = eventLogs;
+        _alerts = alerts;
+    }
+
+    public async Task<List<EventLogDto>> ListEventsAsync(string? eventType, int limit = 50, CancellationToken ct = default)
+    {
+        var clamped = Math.Clamp(limit, 1, 200);
+        var logs = await _eventLogs.ListAsync(eventType, clamped, ct);
+        return logs.Select(EventLogDto.From).ToList();
+    }
+
+    public async Task<PagedResult<EventLogDto>> ListEventsPagedAsync(
+        string? eventType,
+        int page = 1,
+        int pageSize = 20,
+        CancellationToken ct = default)
+    {
+        var safePage = Math.Max(1, page);
+        var safeSize = Math.Clamp(pageSize, 1, 100);
+        var (items, total) = await _eventLogs.ListPagedAsync(eventType, safePage, safeSize, ct);
+        return PagedResult<EventLogDto>.Create(items.Select(EventLogDto.From).ToList(), safePage, safeSize, total);
+    }
+
+    public async Task<List<StockAlertDto>> ListAlertsAsync(bool activeOnly = true, CancellationToken ct = default)
+    {
+        var alerts = await _alerts.ListAsync(activeOnly, ct);
+        return alerts.Select(StockAlertDto.From).ToList();
     }
 }

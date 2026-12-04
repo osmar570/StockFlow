@@ -1,27 +1,42 @@
+using StockFlow.Domain.Entities;
+
 namespace StockFlow.Application;
 
-/// <summary>JWT settings, bound from configuration ("Jwt").</summary>
+/// <summary>JWT and Refresh Token settings, bound from configuration ("Jwt").</summary>
 public class JwtSettings
 {
     public string Secret { get; set; } = string.Empty;
     public string Issuer { get; set; } = "StockFlow";
     public string Audience { get; set; } = "StockFlow";
-    public int ExpiresMinutes { get; set; } = 480;
+    public int ExpiresMinutes { get; set; } = 60;
+    public int RefreshTokenExpirationDays { get; set; } = 7;
 }
 
-/// <summary>Demo credentials, bound from configuration ("DemoUser"). Showcase-only: replace with a real user store in production.</summary>
+/// <summary>Initial admin credentials seeded on first run only when the Users table is empty.</summary>
 public class DemoUserSettings
 {
     public string Username { get; set; } = "admin";
+    public string Email { get; set; } = "admin@stockflow.local";
     public string Password { get; set; } = "admin123";
+}
+
+public interface IPasswordHasher
+{
+    string Hash(string password);
+    bool Verify(string password, string passwordHash);
 }
 
 public interface ITokenService
 {
-    AuthResponse CreateToken(string username);
+    (string Token, DateTime ExpiresAt) CreateAccessToken(User user);
+    string GenerateRefreshToken();
 }
 
 public interface IAuthService
 {
-    AuthResponse? Authenticate(LoginRequest request);
+    Task<AuthResponse?> LoginAsync(LoginRequest request, CancellationToken ct = default);
+    Task<AuthResponse> RegisterAsync(RegisterRequest request, CancellationToken ct = default);
+    Task<AuthResponse?> RefreshAsync(RefreshTokenRequest request, CancellationToken ct = default);
+    Task<bool> RevokeAsync(RefreshTokenRequest request, CancellationToken ct = default);
+    Task<UserProfileDto?> GetProfileAsync(Guid userId, CancellationToken ct = default);
 }
