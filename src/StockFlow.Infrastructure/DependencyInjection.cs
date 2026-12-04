@@ -1,7 +1,10 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using StockFlow.Application;
+using StockFlow.Application.Events;
+using StockFlow.Infrastructure.Messaging;
 
 namespace StockFlow.Infrastructure;
 
@@ -11,6 +14,10 @@ public static class DependencyInjection
     {
         services.Configure<JwtSettings>(config.GetSection("Jwt"));
         services.Configure<DemoUserSettings>(config.GetSection("DemoUser"));
+        services.Configure<RabbitMqSettings>(config.GetSection("RabbitMq"));
+
+        var checkoutOptions = config.GetSection("Checkout").Get<CheckoutOptions>() ?? new CheckoutOptions();
+        services.AddSingleton(checkoutOptions);
 
         // Dev fallback: set UseInMemoryDatabase=true to run the API without PostgreSQL.
         if (config.GetValue<bool>("UseInMemoryDatabase"))
@@ -23,11 +30,37 @@ public static class DependencyInjection
                 config.GetConnectionString("DefaultConnection")));
         }
 
+        services.AddScoped<ICategoryRepository, CategoryRepository>();
+        services.AddScoped<IUserRepository, UserRepository>();
+        services.AddScoped<ISystemSettingRepository, SystemSettingRepository>();
         services.AddScoped<IProductRepository, ProductRepository>();
         services.AddScoped<IOrderRepository, OrderRepository>();
+        services.AddScoped<IEventLogRepository, EventLogRepository>();
+        services.AddScoped<IStockAlertRepository, StockAlertRepository>();
+        services.AddScoped<IDashboardSnapshotRepository, DashboardSnapshotRepository>();
         services.AddScoped<IUnitOfWork, UnitOfWork>();
+
+        services.AddSingleton<IPasswordHasher, Pbkdf2PasswordHasher>();
         services.AddScoped<ITokenService, JwtTokenService>();
         services.AddScoped<IAuthService, AuthService>();
+        services.AddScoped<EventProcessingService>();
+        services.AddScoped<IHealthDiagnosticsService, HealthDiagnosticsService>();
+        services.AddScoped<CheckoutService>();
+        services.AddScoped<UserManagementService>();
+
+        // Default no-op real-time notifier (overridden by SignalR in StockFlow.Api)
+        services.TryAddSingleton<IRealtimeNotifier, NullRealtimeNotifier>();
+
+        // Event-driven messaging (Transactional Outbox + RabbitMQ + Reservation expiration)
+        services.AddSingleton<OutboxSignal>();
+        services.AddSingleton<RabbitMqConnectionProvider>();
+        services.AddSingleton<IBrokerHealthChecker>(sp => sp.GetRequiredService<RabbitMqConnectionProvider>());
+        services.AddSingleton<IEventBus, RabbitMqEventBus>();
+
+        services.AddHostedService<OutboxPublisherWorker>();
+        services.AddHostedService<RabbitMqConsumerWorker>();
+        services.AddHostedService<ReservationExpirationWorker>();
+
         return services;
     }
 }
