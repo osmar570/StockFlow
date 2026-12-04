@@ -1,0 +1,22 @@
+## .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+*.dll
+*.exe
+
+## Node / frontend
+frontend/node_modules/
+frontend/dist/
+
+## Docker / local data
+*.db
+.env
+frontend/.env
+
+## OS / editor
+.DS_Store
+Thumbs.db
+.idea/
