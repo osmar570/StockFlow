@@ -7,22 +7,26 @@ namespace StockFlow.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-[Authorize]
+[Authorize(Roles = "Admin")]
 public class OrdersController : ControllerBase
 {
     private readonly OrderService _service;
     public OrdersController(OrderService service) => _service = service;
 
     [HttpGet]
-    public async Task<ActionResult<List<OrderDto>>> List(
-        [FromQuery] string? status, [FromQuery] DateTime? from, [FromQuery] DateTime? to,
+    public async Task<ActionResult<PagedResult<OrderDto>>> List(
+        [FromQuery] string? status,
+        [FromQuery] DateTime? from,
+        [FromQuery] DateTime? to,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 20,
         CancellationToken ct = default)
     {
         OrderStatus? parsed = null;
         if (!string.IsNullOrWhiteSpace(status) && !Enum.TryParse<OrderStatus>(status, true, out var s))
             return BadRequest(new { message = $"Invalid status '{status}'. Use Created, Completed or Cancelled." });
         if (!string.IsNullOrWhiteSpace(status)) parsed = Enum.Parse<OrderStatus>(status, true);
-        return Ok(await _service.ListAsync(parsed, from, to, ct));
+        return Ok(await _service.ListPagedAsync(parsed, from, to, page, pageSize, ct));
     }
 
     [HttpGet("{id:guid}")]
@@ -64,7 +68,7 @@ public class OrdersController : ControllerBase
 
 [ApiController]
 [Route("api/[controller]")]
-[Authorize]
+[Authorize(Roles = "Admin")]
 public class DashboardController : ControllerBase
 {
     private readonly DashboardService _service;

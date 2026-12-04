@@ -1,17 +1,28 @@
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using StockFlow.Api.Hubs;
 using StockFlow.Application;
+using StockFlow.Application.Events;
 using StockFlow.Infrastructure;
+using StockFlow.Infrastructure.Messaging;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddControllers();
+builder.Services.AddSignalR();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =>
 {
-    c.SwaggerDoc("v1", new OpenApiInfo { Title = "StockFlow API", Version = "v1", Description = "Inventory and orders management API." });
+    c.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "StockFlow API",
+        Version = "v1",
+        Description = "Event-driven inventory and orders management API backed by PostgreSQL, RabbitMQ and SignalR."
+    });
     c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
     {
         Description = "JWT Authorization header. Example: \"Bearer {token}\"",
@@ -26,10 +37,15 @@ builder.Services.AddSwaggerGen(c =>
     });
 });
 
+// Register SignalR real-time notifier before AddInfrastructure so it overrides NullRealtimeNotifier
+builder.Services.AddSingleton<IRealtimeNotifier, SignalRRealtimeNotifier>();
 builder.Services.AddInfrastructure(builder.Configuration);
+
+builder.Services.AddScoped<CategoryService>();
 builder.Services.AddScoped<ProductService>();
 builder.Services.AddScoped<OrderService>();
 builder.Services.AddScoped<DashboardService>();
+builder.Services.AddScoped<EventQueryService>();
 
 var jwt = builder.Configuration.GetSection("Jwt").Get<JwtSettings>() ?? new JwtSettings();
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -44,15 +60,32 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidIssuer = jwt.Issuer,
             ValidAudience = jwt.Audience,
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(
-                string.IsNullOrEmpty(jwt.Secret) ? "dev-only-secret-change-me-in-production-0123456789" : jwt.Secret))
+                string.IsNullOrEmpty(jwt.Secret) ? "dev-only-secret-change-me-in-production-0123456789abcdef" : jwt.Secret))
+        };
+
+        // Allow SignalR WebSocket connections to authenticate via ?access_token=
+        o.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                var accessToken = context.Request.Query["access_token"];
+                var path = context.HttpContext.Request.Path;
+                if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/hubs/stockflow"))
+                    context.Token = accessToken;
+                return Task.CompletedTask;
+            }
         };
     });
 builder.Services.AddAuthorization();
 
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
+    ?? new[] { "http://localhost:5173", "http://localhost:3000" };
+
 builder.Services.AddCors(o => o.AddPolicy("Frontend", p => p
-    .WithOrigins("http://localhost:5173", "http://localhost:3000")
+    .WithOrigins(allowedOrigins)
     .AllowAnyHeader()
-    .AllowAnyMethod()));
+    .AllowAnyMethod()
+    .AllowCredentials()));
 
 var app = builder.Build();
 
@@ -62,15 +95,43 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+var uploadsPath = Path.Combine(app.Environment.ContentRootPath, "uploads");
+Directory.CreateDirectory(uploadsPath);
+app.UseStaticFiles(new StaticFileOptions
+{
+    FileProvider = new PhysicalFileProvider(uploadsPath),
+    RequestPath = "/uploads"
+});
+
 app.UseCors("Frontend");
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
+app.MapHub<StockFlowHub>("/hubs/stockflow");
 
+// Apply EF Core migrations and seed initial data with retries for container startup resilience
 using (var scope = app.Services.CreateScope())
 {
+    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    await DbSeeder.SeedAsync(db);
+    var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
+    var demoUser = scope.ServiceProvider.GetRequiredService<IOptions<DemoUserSettings>>().Value;
+    var checkoutOpts = scope.ServiceProvider.GetRequiredService<CheckoutOptions>();
+    var signal = scope.ServiceProvider.GetRequiredService<OutboxSignal>();
+
+    for (var attempt = 1; attempt <= 10; attempt++)
+    {
+        try
+        {
+            await DbSeeder.SeedAsync(db, hasher, demoUser, signal, checkoutOpts.ReservationTimeoutMinutes);
+            break;
+        }
+        catch (Exception ex) when (attempt < 10)
+        {
+            logger.LogWarning(ex, "Database not ready yet (attempt {Attempt}/10). Retrying in 2s...", attempt);
+            await Task.Delay(TimeSpan.FromSeconds(2));
+        }
+    }
 }
 
 app.Run();
