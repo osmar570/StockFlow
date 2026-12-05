@@ -1,8 +1,8 @@
 # StockFlow — Event-Driven E-Commerce, Inventory & Orders Platform
 
-> **EN** — A full-stack event-driven platform combining a public customer storefront, shopping cart with guest-to-user transfer, checkout stock reservation holds, placeholder payment gateway (PIX, Boleto, Bank Deposit, Credit Card), admin inventory & role management, Health Check observability dashboard, ASP.NET Core 8 (Clean Architecture + EF Core Migrations + Transactional Outbox), RabbitMQ messaging, SignalR WebSockets real-time push, PostgreSQL 16, JWT + Refresh Tokens, React 19 + TypeScript, and Docker Compose.
+> **EN** — A production-ready, full-stack event-driven platform combining a public customer storefront, guest-to-user cart transfer, transactional stock reservation holds (`FOR UPDATE`, `Idempotency-Key`, PostgreSQL sequences), placeholder payment gateway (PIX, Boleto, Bank Deposit, Credit Card), S3-compatible object storage (RustFS / AWS S3 / MinIO) with binary magic-bytes validation, admin inventory & RBAC management, decoupled `StockFlow.Api` + `StockFlow.Worker` hosts, RabbitMQ 3.13 (Transactional Outbox, publisher channel pooling, exponential-backoff retry queues & DLQ), SignalR WebSockets with Redis 7 horizontal backplane and role/user group segmentation, OpenTelemetry + Serilog JSON observability, RFC 7807 `ProblemDetails` + FluentValidation, Kubernetes `/health/live` & `/health/ready` probes, PostgreSQL 16 (5 EF Core Migrations + advisory lock), React 19 + TypeScript, 102 xUnit tests (including Testcontainers), and Docker Compose.
 >
-> **PT** — Uma plataforma full-stack orientada a eventos combinando loja pública para clientes, carrinho de compras com transferência automática do visitante para o usuário ao logar, reserva temporária de estoque no pagamento, gateway de pagamento placeholder (PIX, Boleto, Depósito Bancário e Cartão de Crédito), gestão administrativa de estoque e perfis, dashboard de observabilidade Health Check, ASP.NET Core 8 (Clean Architecture + EF Core Migrations + Transactional Outbox), mensageria RabbitMQ, push em tempo real via SignalR WebSockets, PostgreSQL 16, JWT + Refresh Tokens, React 19 + TypeScript e Docker Compose.
+> **PT** — Uma plataforma full-stack orientada a eventos pronta para produção combinando loja pública para clientes, carrinho de compras com transferência automática do visitante ao logar, reserva transacional de estoque (`FOR UPDATE`, `Idempotency-Key`, sequence PostgreSQL), gateway de pagamento placeholder (PIX, Boleto, Depósito Bancário e Cartão de Crédito), object storage compatível com S3 (RustFS / AWS S3 / MinIO) com validação por *magic bytes*, gestão administrativa e RBAC, hosts desacoplados `StockFlow.Api` + `StockFlow.Worker`, RabbitMQ 3.13 (Transactional Outbox, pool de canais, filas de retry com backoff exponencial e DLQ), SignalR WebSockets com backplane horizontal Redis 7 e segmentação por grupos (`Admins` / `User:{userId}`), observabilidade OpenTelemetry + Serilog JSON, RFC 7807 `ProblemDetails` + FluentValidation, probes Kubernetes `/health/live` e `/health/ready`, PostgreSQL 16 (5 migrations EF Core + advisory lock), React 19 + TypeScript, 102 testes xUnit (incluindo Testcontainers) e Docker Compose.
 
 ---
 
@@ -11,27 +11,25 @@
 ### 1. Public Storefront, Guest Cart & Checkout Stock Hold / Loja Pública, Carrinho e Reserva de Estoque
 - **Storefront as Default Home (`http://localhost:3000`):** Visitors land directly on the customer store without needing to log in (`GET /api/products`, `GET /api/products/{id}`, `GET /api/categories`, `GET /api/checkout/config` are publicly accessible).
 - **Guest Cart with Zero Stock Allocation → Automatic Transfer on Login:** Visitors can browse products, inspect individual product detail pages, and build a shopping cart (`stockflow-cart:guest`) **without logging in and without allocating or locking stock**. When they click to purchase and sign in (or register), their guest cart is automatically merged into their account's cart (`stockflow-cart:user:<username>`) and ready for checkout.
-- **Parameterizable Stock Reservation During Payment (Default: 60 min / 1 hour):** Starting checkout (`POST /api/checkout/initiate`) temporarily holds `ReservedQuantity` on each product until the payment deadline expires — preventing overselling while keeping physical `StockQuantity` intact until payment is confirmed. The duration (`Checkout:ReservationTimeoutMinutes`, default `60`, range `1–1440`) is configurable via environment variable or at runtime by an Admin in **Users & Settings** (`PUT /api/settings/checkout`).
+- **Parameterizable Stock Reservation During Payment (Default: 60 min / 1 hour):** Starting checkout (`POST /api/checkout/initiate` with `Idempotency-Key`) locks product rows in deterministic `ProductId` order (`SELECT ... FOR UPDATE`), generates collision-free order numbers via PostgreSQL `order_number_seq`, and temporarily holds `ReservedQuantity` until the payment deadline expires — preventing overselling and deadlocks while keeping physical `StockQuantity` intact until payment is confirmed. The duration (`Checkout:ReservationTimeoutMinutes`, default `60`, range `1–1440`) is configurable via environment variable or at runtime by an Admin in **Users & Settings** (`PUT /api/settings/checkout`).
 - **Payment Gateway Placeholder (4 Methods):** Supports **PIX** (Copia e Cola), **Boleto Bancário** (linha digitável), **Depósito Bancário (`BankDeposit`)**, and **Cartão de Crédito (`CreditCard`)**, displaying generated payment instructions and a live countdown timer.
-  - **Confirm Payment (`POST /api/checkout/{orderId}/confirm-payment`):** Permanently deducts reserved stock, marks the order `Paid`, and dispatches all completion domain events (`payment.confirmed`, `stock.deducted`, `order.created`, `order.completed`, plus `stock.low` when applicable) through Outbox → RabbitMQ → SignalR.
-  - **Cancel or Automatic Expiration (`ReservationExpirationWorker`):** Cancelling checkout or letting the payment timer expire automatically releases the held stock (`stock.reservation_released`, `checkout.expired` / `order.cancelled`).
+  - **Confirm Payment (`POST /api/checkout/{orderId}/confirm-payment` with `Idempotency-Key`):** Permanently deducts reserved stock, marks the order `Paid`, and dispatches all completion domain events (`payment.confirmed`, `stock.deducted`, `order.created`, `order.completed`, plus `stock.low` when applicable) through Outbox → Redis wakeup → `StockFlow.Worker` → RabbitMQ → SignalR (`Admins` & `User:{userId}`).
+  - **Cancel or Automatic Expiration (`ReservationExpirationWorker` in `StockFlow.Worker`):** Cancelling checkout or letting the payment timer expire automatically sweeps overdue rows with `FOR UPDATE SKIP LOCKED`, releasing held stock (`stock.reservation_released`, `checkout.expired` / `order.cancelled`).
 
-### 2. Optional Product Images & Per-Page Frontend Cache / Imagens Opcionais e Cache no Frontend
-- **Optional Product Images:** Admins can register or edit products with an optional image via file upload (`POST /api/products/upload-image`, JPG/PNG/WEBP/GIF up to 5 MB, served from `/uploads/...` and persisted in Docker volume `stockflow-uploads`) or by pasting an external image URL.
+### 2. Hardened S3 Product Images & Per-Page Frontend Cache / Imagens em Object Storage S3 e Cache no Frontend
+- **Hardened Optional Product Images (Magic Bytes + S3 Object Storage):** Admins can upload optional product images (`POST /api/products/upload-image`, JPG/PNG/WEBP/GIF up to 5 MB) validated by both file extension and **binary magic-byte signatures** (`ImageUploadValidator`), persisted to S3-compatible object storage (**RustFS** in Docker Compose, compatible with AWS S3 / MinIO / Cloudflare R2 via `AWSSDK.S3`, with local disk fallback), or linked via external URL.
 - **Per-Page & Per-Product Frontend Cache (`frontend/src/api/productCache.ts`):** Every paginated product page (`search`, `categoryId`, `lowStockOnly`, `page`, `pageSize`) and every individual product detail page is cached in memory + `sessionStorage` (60s TTL) with a visible `HIT / API` cache indicator, manual refresh button, and automatic invalidation on product mutations, checkout actions, and live SignalR events.
 
-### 3. Separate Customer vs Admin Views & RBAC / Visões Separadas e Controle de Perfis
-- **Distinct User Profiles:**
-  - **Customer (`Customer`):** Sees **Store**, **Cart**, and **My Orders** (`GET /api/checkout/my-orders`). Blocked (`403 Forbidden`) from all administrative endpoints.
-  - **Administrator (`Admin`):** Sees **Dashboard**, **Products** (CRUD + image upload + categories), **Orders**, **Users & Settings**, **Events**, **Health Check**, and **Store**.
-- **Protected Role Changes:** Public registration (`POST /api/auth/register`) always creates a `Customer` account. Promoting or demoting a user (`Customer` ↔ `Admin`) is restricted exclusively to an existing **Admin** (`PUT /api/users/{id}/role`, protecting the last remaining Admin) or direct PostgreSQL updates, emitting `user.role_changed`.
-- **Real User Store + Refresh Token Rotation:** Users are persisted in PostgreSQL (`Users` & `RefreshTokens`) with salted **PBKDF2-SHA256** password hashes, 60-minute JWT access tokens, 7-day rotating refresh tokens (`POST /api/auth/refresh`), silent frontend token refresh on `401`, and logout revocation (`POST /api/auth/revoke`).
+### 3. Production Security, Separate Customer vs Admin Views & RBAC / Segurança, Visões Separadas e Perfis
+- **Distinct User Profiles & Segmented SignalR Groups:**
+  - **Customer (`Customer`):** Sees **Store**, **Cart**, and **My Orders** (`GET /api/checkout/my-orders`). Blocked (`403 Forbidden`) from all administrative endpoints and receives only scoped `OrderUpdated` SignalR pushes on their `User:{userId}` group.
+  - **Administrator (`Admin`):** Sees **Dashboard** (served from the materialized `DashboardSnapshot` read model + SQL aggregates), **Products** (CRUD + S3 image upload + categories), **Orders**, **Users & Settings**, **Events**, **Health Check**, and **Store**, receiving `EventReceived`, `AlertUpdated`, and `DashboardUpdated` pushes exclusively on the `Admins` SignalR group.
+- **Protected Role Changes & Hardened Auth:** Public registration (`POST /api/auth/register`) always creates a `Customer` account. Auth endpoints are protected by per-IP **Rate Limiting** (`10 req/min`, HTTP `429` + `Retry-After`), **fail-fast JWT secret validation** (`>= 32` bytes, no dev placeholders outside `Development`), salted **PBKDF2-SHA256** hashes, 60-minute JWTs, and 7-day rotating refresh tokens with **Reuse Detection / Token Family Revocation** (`RefreshToken.FamilyId`).
 
-### 4. Health Check Observability Dashboard / Tela de Health Check (Dashboard)
-- Accessible to Admins via the **Health Check** tab (`GET /api/health/details` + live browser probes):
-  - **PostgreSQL Diagnostics:** Validates connectivity, latency (ms), server version, applied EF Core migrations, pending Outbox count, and live connection pool telemetry from `pg_stat_activity` vs `max_connections` (**active**, **running**, **idle**, **max supported**, **available slots**, and `%` capacity gauge).
-  - **RabbitMQ Messaging & Queue Saturation:** Validates broker connectivity, latency, and inspects all 5 queues via AMQP (`QueueDeclarePassive`), displaying message counts, active consumers, fill progress bars, and full/DLQ alerts (`Empty (OK)`, `Normal`, `High`, `Full`, `Has Failed Messages`).
-  - **Live API Endpoints Probe & SignalR Status:** Probes 9 live backend endpoints from the browser in parallel, displaying HTTP status and response latency (ms) alongside live SignalR WebSocket state.
+### 4. Observability, Health Probes & Diagnostics Dashboard / Observabilidade, Probes e Tela de Health Check
+- **Distributed Tracing & Structured Logs:** OpenTelemetry W3C `traceparent` + `X-Correlation-Id` propagated across HTTP → `OutboxMessages` → RabbitMQ AMQP headers → consumers → Serilog compact JSON logs in both `StockFlow.Api` and `StockFlow.Worker`.
+- **RFC 7807 `ProblemDetails` & Declarative Validation:** Centralized `GlobalExceptionHandler` (`application/problem+json` with `traceId`, `correlationId`, and `errors`) + `FluentValidation` across all request DTOs.
+- **Kubernetes Probes & Admin Health Dashboard:** Dedicated `GET /health/live` (zero external calls) and `GET /health/ready` (PostgreSQL, RabbitMQ, Redis via `AddHealthChecks()`), plus the Admin **Health Check** tab (`GET /api/health/details`) inspecting `pg_stat_activity` vs `max_connections`, RabbitMQ queue saturation/DLQ, live API latency probes, and SignalR WebSocket state.
 
 ---
 
@@ -39,15 +37,18 @@
 
 | Layer | Tech |
 |---|---|
-| Backend | ASP.NET Core 8, Clean Architecture (`Api` / `Application` / `Domain` / `Infrastructure`) |
-| Messaging | RabbitMQ 3.13 (`RabbitMQ.Client`), Topic Exchange, Dead-Letter Exchange/Queue, Transactional Outbox |
-| Real-time | ASP.NET Core SignalR (`/hubs/stockflow`) + `@microsoft/signalr` WebSockets |
-| Data | Entity Framework Core 8 (versioned Migrations) + PostgreSQL 16 (`Npgsql`) |
-| Auth & Security | PostgreSQL User Store (`Users` + `RefreshTokens`), PBKDF2-SHA256, JWT Bearer + Refresh Token Rotation, Role-Based Authorization (`Admin` / `Customer`) |
+| Backend API | ASP.NET Core 8 (`StockFlow.Api`), Clean Architecture (`Domain` / `Application` / `Infrastructure`), `IExceptionHandler` (RFC 7807 `ProblemDetails`), `FluentValidation` |
+| Background Host | Dedicated .NET 8 Generic Host (`StockFlow.Worker`) running `OutboxPublisherWorker`, `RabbitMqConsumerWorker`, `ReservationExpirationWorker`, and Redis outbox wakeup listener |
+| Messaging | RabbitMQ 3.13 (`RabbitMQ.Client`), Topic Exchange, Transactional Outbox (`FOR UPDATE SKIP LOCKED`), bounded publisher channel pool with confirms, delayed exponential-backoff retry exchange/queues (`*.retry`), and Dead-Letter Queue (`stockflow.dlq`) |
+| Real-time & Scale | ASP.NET Core SignalR (`/hubs/stockflow`) with **Redis 7 Backplane** (`AddStackExchangeRedis`), role/user group segmentation (`Admins` & `User:{userId}`), and atomic worker-to-API Redis relay |
+| Data & Concurrency | Entity Framework Core 8 (5 versioned Migrations serialized via `pg_advisory_lock` + `--migrate-only` CLI), PostgreSQL 16 (`Npgsql`), `ConcurrencyStamp` optimistic locking, ordered `FOR UPDATE` row locking, `order_number_seq`, `IdempotencyRecords`, `DashboardSnapshots` read model |
+| Object Storage | S3-compatible storage (`AWSSDK.S3`) backed by **RustFS** in Docker Compose (compatible with AWS S3 / MinIO / R2) + binary magic-bytes validation (`ImageUploadValidator`) |
+| Auth & Security | PostgreSQL User Store (`Users` + `RefreshTokens` with `FamilyId` reuse detection), PBKDF2-SHA256, fail-fast JWT secret validation, ASP.NET Core `AddRateLimiter`, RBAC (`Admin` / `Customer`) |
+| Observability | OpenTelemetry distributed tracing (`StockFlow` `ActivitySource`, ASP.NET Core + HttpClient + optional OTLP exporter), Serilog compact JSON logs, `CorrelationIdMiddleware`, Kubernetes `/health/live` & `/health/ready` |
 | Docs | Swagger / OpenAPI |
-| Tests | xUnit (68 unit tests) |
+| Tests & Linters | xUnit (**102 tests**: 91 unit + 11 Testcontainers PostgreSQL 16 / RabbitMQ 3.13 integration & concurrency stress tests), Roslyn Analyzers (`-warnaserror`), `dotnet format`, `oxlint` (`--deny-warnings`), `tsc` |
 | Frontend | React 19 + TypeScript + Vite 8 + Nginx + Per-page/Per-product Cache |
-| Infra | Docker Compose (Frontend, Backend, PostgreSQL, RabbitMQ + persistent volumes), GitHub Actions CI |
+| Infra | Docker Compose (7 services: Frontend, API, Worker, PostgreSQL 16, RabbitMQ 3.13, Redis 7, RustFS S3 + persistent volumes), GitHub Actions CI |
 
 ---
 
@@ -66,22 +67,27 @@ flowchart TB
         SignalRClient["SignalR Client\n(@microsoft/signalr WS)"]
     end
 
-    subgraph Api["Backend — ASP.NET Core 8 Clean Architecture (:5000)"]
+    subgraph Api["StockFlow.Api — Stateless HTTP & SignalR Host (:5000)"]
         direction TB
-        Controllers["StockFlow.Api\nControllers + RBAC (Public / Auth / Admin)\nJWT + Refresh Token Rotation\nStatic /uploads + Health Diagnostics"]
-        Hub["SignalR Hub\n(/hubs/stockflow)"]
-        AppLayer["StockFlow.Application\nProduct, Category, Order, Checkout,\nUserManagement, Dashboard, EventProcessing"]
-        DomainLayer["StockFlow.Domain\nAggregates: Product, Category, Order,\nUser, RefreshToken, SystemSetting\n19 Strongly-Typed Domain Events"]
-        subgraph Workers["StockFlow.Infrastructure — Background Workers"]
-            OutboxWorker["OutboxPublisherWorker\n(OutboxSignal + Publisher Confirms)"]
-            ConsumerWorker["RabbitMqConsumerWorker\n(4 Durable Queues, Ack/Nack)"]
-            ExpiryWorker["ReservationExpirationWorker\n(Releases Expired Payment Holds)"]
-        end
+        Pipeline["HTTP Middleware & Probes\nCorrelationId + OpenTelemetry + Serilog JSON\nGlobalExceptionHandler (RFC 7807) + RateLimiter\n/health/live & /health/ready"]
+        Controllers["Controllers + FluentValidation + RBAC\nFail-Fast JWT + Refresh Family Revocation\nIdempotencyService + ImageUploadValidator"]
+        Hub["SignalR Hub (/hubs/stockflow)\nSegmented Groups: Admins & User:{userId}\n+ RedisRealtimeRelayService (atomic RPOP)"]
+        AppLayer["StockFlow.Application\nProduct, Category, Order, Checkout,\nDashboard (Snapshot + SQL), UserManagement"]
+        DomainLayer["StockFlow.Domain\nEncapsulated Aggregates (private set; + Factories)\nConcurrencyStamp + 19 Domain Events"]
     end
 
-    subgraph Storage["Data & File Persistence"]
-        Postgres[("PostgreSQL 16 (:5432)\nEF Core Migrations (v1 + v2)\nUsers, RefreshTokens, Categories,\nProducts (ImageUrl, ReservedQty),\nOrders, SystemSettings, OutboxMessages,\nEventLogs, StockAlerts, DashboardSnapshots")]
-        Uploads[("Docker Volume\nstockflow-uploads\n(/app/uploads)")]
+    subgraph Worker["StockFlow.Worker — Dedicated .NET 8 Background Host"]
+        direction TB
+        OutboxWorker["OutboxPublisherWorker\n(FOR UPDATE SKIP LOCKED +\nPooled Publisher Channels + Confirms)"]
+        ConsumerWorker["RabbitMqConsumerWorker\n(4 Durable Queues + Trace Propagation +\nExponential Retry 2s→4s→8s → DLQ)"]
+        ExpiryWorker["ReservationExpirationWorker\n(FOR UPDATE SKIP LOCKED Sweep)"]
+        WorkerRedis["RedisOutboxSignalListener &\nRedisRealtimeNotifier (LPUSH)"]
+    end
+
+    subgraph Infra["Persistence, Cache & Object Storage"]
+        Postgres[("PostgreSQL 16 (:5432)\n5 EF Core Migrations + pg_advisory_lock\norder_number_seq + FOR UPDATE / SKIP LOCKED\nUsers, RefreshTokens (FamilyId), Categories,\nProducts (ConcurrencyStamp), Orders,\nIdempotencyRecords, OutboxMessages (Trace),\nEventLogs, StockAlerts, DashboardSnapshots")]
+        Redis[("Redis 7 (:6379)\nSignalR Horizontal Backplane\nPub/Sub: stockflow:outbox:notify\nList: stockflow:realtime:queue")]
+        S3[("S3 Object Storage — RustFS (:9000 / :9001)\nBucket: stockflow-images (stockflow-s3-data)\nCompatible with AWS S3 / MinIO / R2")]
     end
 
     subgraph Broker["Messaging — RabbitMQ 3.13 (:5672 / UI :15672)"]
@@ -90,42 +96,51 @@ flowchart TB
         QAlerts["stockflow.alerts.queue\n(stock.low, restored, released, product.*)"]
         QOrders["stockflow.orders.queue\n(order.#, checkout.#, payment.#)"]
         QDash["stockflow.dashboard.queue\n(product.#, stock.#, order.#, checkout.#, payment.#)"]
+        RetryEx["Direct Retry Exchange\nstockflow.retry.exchange\n→ 4 Companion *.retry Queues (TTL)"]
         DLX["Dead-Letter Exchange\nstockflow.dlx → stockflow.dlq"]
     end
 
     StoreUI --> ProdCache
     StoreUI --> CartStore
-    StoreUI -->|"Public HTTP/JSON"| Controllers
-    AdminUI -->|"Authenticated Admin HTTP/JSON"| Controllers
-    Controllers --> AppLayer --> DomainLayer
-    Controllers -->|"Image Upload / Static"| Uploads
-    AppLayer -->|"Atomic Tx (Entities + Outbox)"| Postgres
-    Controllers -.->|"pg_stat_activity & max_connections"| Postgres
-    Controllers -.->|"AMQP QueueDeclarePassive"| Broker
+    StoreUI -->|"Public / Customer HTTP + X-Correlation-Id"| Pipeline
+    AdminUI -->|"Admin HTTP + X-Correlation-Id"| Pipeline
+    Pipeline --> Controllers --> AppLayer --> DomainLayer
+    Controllers -->|"Validated Magic Bytes (AWSSDK.S3)"| S3
+    StoreUI -.->|"Direct Image Load (HTTP)"| S3
+    AppLayer -->|"Atomic Tx (FOR UPDATE + Outbox + Trace)"| Postgres
+    AppLayer -.->|"Outbox Wakeup Ping"| Redis
+    Controllers -.->|"Readiness / pg_stat_activity"| Postgres
+    Controllers -.->|"Readiness / QueueDeclarePassive"| Broker
 
-    OutboxWorker -->|"Poll / Signal"| Postgres
-    OutboxWorker -->|"Publish (Confirm)"| Exchange
-    ExpiryWorker -->|"Sweep Expired Holds"| Postgres
+    Redis -.->|"Sub-5ms Outbox Wakeup"| WorkerRedis
+    WorkerRedis --> OutboxWorker
+    OutboxWorker -->|"SKIP LOCKED Batch"| Postgres
+    OutboxWorker -->|"Pooled Channel + Confirms\n(traceparent + CorrelationId)"| Exchange
+    ExpiryWorker -->|"SKIP LOCKED Expired Holds"| Postgres
 
     Exchange --> QAudit
     Exchange --> QAlerts
     Exchange --> QOrders
     Exchange --> QDash
-    QAudit -.->|"BasicNack"| DLX
-    QAlerts -.->|"BasicNack"| DLX
-    QOrders -.->|"BasicNack"| DLX
-    QDash -.->|"BasicNack"| DLX
 
     QAudit --> ConsumerWorker
     QAlerts --> ConsumerWorker
     QOrders --> ConsumerWorker
     QDash --> ConsumerWorker
 
-    ConsumerWorker -->|"Audit Logs, Alerts, Snapshot"| Postgres
-    ConsumerWorker -->|"EventReceived, AlertUpdated,\nDashboardUpdated"| Hub
-    Hub -->|"WebSockets Push"| SignalRClient
+    ConsumerWorker -.->|"Transient Failure (Attempt 1..3)"| RetryEx
+    RetryEx -.->|"TTL Expired (Per-Queue Re-route)"| QAudit
+    RetryEx -.->|"TTL Expired (Per-Queue Re-route)"| QOrders
+    ConsumerWorker -.->|"Retries Exhausted (BasicNack)"| DLX
+
+    ConsumerWorker -->|"Audit Logs, Alerts,\nSQL DashboardSnapshot"| Postgres
+    ConsumerWorker -->|"LPUSH Scoped Events"| WorkerRedis
+    WorkerRedis --> Redis
+    Redis -->|"Atomic RPOP + SignalR Backplane"| Hub
+    Hub -->|"Admins Group:\nEventReceived, AlertUpdated, DashboardUpdated"| SignalRClient
+    Hub -->|"User:{userId} Group:\nOrderUpdated"| SignalRClient
     SignalRClient -.->|"Auto-Invalidate Cache\n& Live UI Refresh"| ProdCache
-    SignalRClient -.->|"Live Dashboard / Events"| AdminUI
+    SignalRClient -.->|"Live Admin Updates"| AdminUI
 ```
 
 ### Checkout, Stock Hold & Event Flow / Fluxo de Compra, Reserva de Estoque e Eventos
@@ -134,57 +149,64 @@ flowchart TB
 sequenceDiagram
     actor Visitor as Visitor / Customer
     participant FE as React Storefront + Cache
-    participant API as StockFlow.Api + CheckoutService
-    participant DB as PostgreSQL (Entities + Outbox)
-    participant RMQ as RabbitMQ (stockflow.events)
-    participant Exp as ReservationExpirationWorker
-    participant WS as SignalR Hub (/hubs/stockflow)
+    participant API as StockFlow.Api (HTTP + SignalR)
+    participant DB as PostgreSQL 16 (FOR UPDATE + Outbox)
+    participant Redis as Redis 7 (Wakeup + Backplane)
+    participant Worker as StockFlow.Worker
+    participant RMQ as RabbitMQ 3.13 (Events + Retry + DLQ)
 
     Visitor->>FE: Browse products (per-page cache) & add to Guest Cart
     Note over FE: Zero stock allocated while items are in cart
     Visitor->>FE: Click "Log in to Complete Purchase"
-    FE->>API: POST /api/auth/login (or /register)
-    API-->>FE: JWT + Refresh Token
+    FE->>API: POST /api/auth/login (Rate-Limited, X-Correlation-Id)
+    API-->>FE: JWT + Rotating Refresh Token (FamilyId)
     Note over FE: Guest cart automatically merged into user's cart
     Visitor->>FE: Select PIX / Boleto / BankDeposit / CreditCard & start payment
-    FE->>API: POST /api/checkout/initiate
-    API->>DB: ReserveStock (+ReservedQuantity) + Order (AwaitingPayment, +60m) + Outbox
-    DB-->>RMQ: OutboxPublisherWorker publishes stock.reserved & checkout.initiated
-    RMQ-->>WS: Consumers log audit, update projection & push SignalR update
-    API-->>FE: Payment reference + live countdown timer
+    FE->>API: POST /api/checkout/initiate (Idempotency-Key + X-Correlation-Id)
+    API->>DB: Tx: Idempotency check → FOR UPDATE (sorted ProductId) → nextval(order_number_seq) → ReserveStock + Outbox (TraceParent)
+    API-->>Redis: Publish stockflow:outbox:notify wakeup
+    API-->>FE: 201 Created (Payment reference + countdown + X-Trace-Id)
+    Redis-->>Worker: Wake OutboxPublisherWorker immediately
+    Worker->>DB: SELECT ... FOR UPDATE SKIP LOCKED (OutboxMessages)
+    Worker->>RMQ: Pooled channel publishes stock.reserved & checkout.initiated (with traceparent)
+    RMQ->>Worker: Consumers log audit, update SQL DashboardSnapshot & LPUSH realtime event
+    Worker-->>Redis: LPUSH stockflow:realtime:queue
+    Redis-->>API: Atomic RPOP → SignalR Backplane pushes Admins + User:{userId} (OrderUpdated)
 
     alt Customer confirms payment before timeout
         Visitor->>FE: Click "Confirm Payment" (Gateway Placeholder)
-        FE->>API: POST /api/checkout/{id}/confirm-payment
-        API->>DB: Deduct physical stock, clear ReservedQuantity, Order=Paid + Outbox
-        DB-->>RMQ: Publish payment.confirmed, stock.deducted, order.created, order.completed, stock.low
-        RMQ-->>WS: Audit + Low-Stock Alerts + Dashboard Projection + Live SignalR push
+        FE->>API: POST /api/checkout/{id}/confirm-payment (Idempotency-Key)
+        API->>DB: Tx: FOR UPDATE → Deduct StockQuantity, clear ReservedQuantity, Order=Paid + Outbox
+        API-->>Redis: Outbox wakeup ping
+        Worker->>RMQ: Publish payment.confirmed, stock.deducted, order.created, order.completed, stock.low
+        RMQ->>Worker: Audit + Low-Stock Alerts + DashboardSnapshot → Redis → Segmented SignalR push
     else Payment window expires (default 60 min)
-        Exp->>DB: ReleaseReservedStock, Order=Expired + Outbox
-        DB-->>RMQ: Publish stock.reservation_released & checkout.expired
-        RMQ-->>WS: Audit + Alerts + Dashboard Projection + Cache invalidation
+        Worker->>DB: ReservationExpirationWorker (FOR UPDATE SKIP LOCKED) → ReleaseReservedStock, Order=Expired + Outbox
+        Worker->>RMQ: Publish stock.reservation_released & checkout.expired
+        RMQ->>Worker: Audit + Alerts + DashboardSnapshot → Redis → SignalR push & cache invalidation
     end
 ```
 
 ### How the Event Flow Works / Como o Fluxo de Eventos Funciona
 
-1. **Domain Events (`StockFlow.Domain/Events`):** Business methods on `Product`, `Category`, `Order`, and `User` enforce invariants and raise strongly-typed domain events.
-2. **Transactional Outbox (`OutboxMessages`):** On `IUnitOfWork.SaveChangesAsync()`, domain events are serialized and saved to `OutboxMessages` in the **same PostgreSQL transaction** as entity changes — preventing lost events if the broker restarts or is briefly unavailable.
-3. **Outbox Publisher (`OutboxPublisherWorker`):** Woken immediately via an in-process `OutboxSignal` after commits (with polling fallback), publishing each event to RabbitMQ with **publisher confirms** (`ConfirmSelect` + `WaitForConfirmsOrDie`) and persistent delivery mode.
-4. **Dedicated RabbitMQ Consumers (`RabbitMqConsumerWorker`) + SignalR Push:** Four durable queues consume events independently with manual `BasicAck` / `BasicNack` (failed messages route automatically to `stockflow.dlq`), persisting audit logs, managing stock alerts, updating dashboard projections, and pushing live updates (`EventReceived`, `AlertUpdated`, `DashboardUpdated`) over SignalR WebSockets.
-5. **Reservation Expiration Worker (`ReservationExpirationWorker`):** Periodically sweeps overdue `AwaitingPayment` orders whose payment window has expired, releasing `ReservedQuantity` and publishing expiration events.
+1. **Encapsulated Domain Events (`StockFlow.Domain/Events`):** Domain factories (`Product.Create`, `User.Create`) and aggregate methods enforce invariants (`private set;` on `StockQuantity`, `ReservedQuantity`, `Order.Status`, `User.Role`), refresh `ConcurrencyStamp`, and raise strongly-typed domain events.
+2. **Transactional Outbox with Trace Propagation (`OutboxMessages`):** On `IUnitOfWork.SaveChangesAsync()`, domain events are serialized alongside the active `CorrelationId` and W3C `TraceParent` and saved to `OutboxMessages` in the **same PostgreSQL transaction** as entity changes — followed by a cross-process Redis wakeup ping (`stockflow:outbox:notify`).
+3. **Decoupled Outbox Publisher (`StockFlow.Worker` / `OutboxPublisherWorker`):** Woken in milliseconds via Redis pub/sub (with polling fallback), locks batches safely across worker replicas with `FOR UPDATE SKIP LOCKED`, and publishes via a **bounded pool of confirm-enabled RabbitMQ channels** (`WaitForConfirmsOrDie`) carrying `X-Correlation-Id` and `traceparent` AMQP headers.
+4. **Resilient RabbitMQ Consumers (`RabbitMqConsumerWorker`) + Segmented SignalR Push:** Four durable queues consume events with OpenTelemetry consumer spans and manual `BasicAck`/`BasicNack`. Transient failures are routed to per-queue delayed retry queues (`*.retry`) with bounded exponential backoff (`2s → 4s → 8s`, preserving the original routing key) before exhausted messages dead-letter into `stockflow.dlq`. Processed updates persist audit logs, stock alerts, and SQL-aggregated `DashboardSnapshots`, then push via Redis (`LPUSH` → atomic `RPOP` → SignalR Redis Backplane) to segmented `Admins` (`EventReceived`, `AlertUpdated`, `DashboardUpdated`) and `User:{userId}` (`OrderUpdated`) groups.
+5. **Multi-Replica Safe Expiration Worker (`ReservationExpirationWorker`):** Runs inside `StockFlow.Worker`, sweeping overdue `AwaitingPayment` orders with `FOR UPDATE SKIP LOCKED` to release `ReservedQuantity` and emit expiration events without duplicate work across replicas.
 
 ### RabbitMQ Topology / Topologia RabbitMQ
 
 | Resource | Type | Routing Keys / Bindings | Purpose / Finalidade |
 |---|---|---|---|
 | `stockflow.events` | Topic Exchange (durable) | — | Main domain event exchange |
-| `stockflow.dlx` | Fanout Exchange (durable) | — | Dead-letter exchange for failed messages |
-| `stockflow.dlq` | Queue (durable) | Bound to `stockflow.dlx` | Stores messages rejected with `BasicNack` |
-| `stockflow.audit.queue` | Queue (durable) | `#` | Idempotent audit trail persisted to `EventLogs` + SignalR `EventReceived` push |
-| `stockflow.alerts.queue` | Queue (durable) | `stock.low`, `stock.restored`, `stock.reservation_released`, `product.updated`, `product.deleted` | Opens/updates/resolves `StockAlerts` + SignalR `AlertUpdated` push |
-| `stockflow.orders.queue` | Queue (durable) | `order.#`, `checkout.#`, `payment.#` | Tracks checkout, payment, and order lifecycle events |
-| `stockflow.dashboard.queue` | Queue (durable) | `product.#`, `stock.#`, `order.#`, `checkout.#`, `payment.#` | Updates materialized `DashboardSnapshot` + SignalR `DashboardUpdated` push |
+| `stockflow.retry.exchange` | Direct Exchange (durable) | Routes by target queue name | Routes transient consumer failures into per-queue delayed retry queues |
+| `stockflow.dlx` | Fanout Exchange (durable) | — | Dead-letter exchange for messages after retries are exhausted |
+| `stockflow.dlq` | Queue (durable) | Bound to `stockflow.dlx` | Stores messages rejected with `BasicNack` after max retries |
+| `stockflow.audit.queue` (+ `.retry`) | Queue (durable) | `#` | Idempotent audit trail persisted to `EventLogs` + `Admins` SignalR `EventReceived` push |
+| `stockflow.alerts.queue` (+ `.retry`) | Queue (durable) | `stock.low`, `stock.restored`, `stock.reservation_released`, `product.updated`, `product.deleted` | Opens/updates/resolves `StockAlerts` + `Admins` SignalR `AlertUpdated` push |
+| `stockflow.orders.queue` (+ `.retry`) | Queue (durable) | `order.#`, `checkout.#`, `payment.#` | Tracks checkout/payment/order lifecycle + scoped `User:{userId}` SignalR `OrderUpdated` push |
+| `stockflow.dashboard.queue` (+ `.retry`) | Queue (durable) | `product.#`, `stock.#`, `order.#`, `checkout.#`, `payment.#` | Updates SQL-aggregated `DashboardSnapshot` read model + `Admins` SignalR `DashboardUpdated` push |
 
 ### Event Catalog / Catálogo de Eventos (19 eventos)
 
@@ -230,7 +252,7 @@ Schema changes are managed via versioned Entity Framework Core 8 migrations appl
 
 ### With Docker Compose (recommended / recomendado)
 
-Everything (Frontend, Backend API + SignalR + Image Uploads, PostgreSQL 16 with EF Core Migrations, RabbitMQ 3.13 + Management UI) is pre-configured with persistent volumes, healthchecks, and startup ordering:
+Everything (Frontend, Stateless API + SignalR Redis Backplane, Dedicated `StockFlow.Worker`, PostgreSQL 16 with 5 EF Core Migrations + Advisory Lock, RabbitMQ 3.13 + Management UI, Redis 7, and RustFS S3 Object Storage) is pre-configured with persistent volumes, healthchecks, and startup ordering:
 
 ```bash
 docker compose up --build
@@ -356,13 +378,13 @@ npm run typecheck
 ## Summary of Modifications / Histórico de Modificações
 
 - [x] **Event-Driven Architecture with RabbitMQ & Transactional Outbox:** Refactored all domain mutations to emit domain events persisted atomically in `OutboxMessages`, published with confirms to `stockflow.events`, consumed across 4 durable queues + DLQ (`stockflow.dlq`), and audited idempotently.
-- [x] **EF Core Versioned Migrations:** Replaced `EnsureCreated` with versioned EF Core 8 migrations (`InitialCreate` and `AddEcommerceCheckoutImagesAndSettings`) applied via `Database.MigrateAsync()` on startup.
+- [x] **EF Core Versioned Migrations & Multi-Replica Safety:** Replaced `EnsureCreated` with 5 versioned EF Core 8 migrations serialized via PostgreSQL `pg_advisory_lock(782654321)` + `--migrate-only` CLI mode for isolated Kubernetes init containers/jobs.
 - [x] **Real User Store, Refresh Tokens & RBAC:** Added PostgreSQL `Users` & `RefreshTokens` tables with PBKDF2-SHA256 password hashing, JWT + rotating refresh tokens, public `Customer` registration, separate Customer vs Admin UI portals, and Admin-only role management (`PUT /api/users/{id}/role`).
 - [x] **Product Categories Entity & Pagination:** Normalized `Category` as a first-class entity with CRUD/domain events and added `PagedResult<T>` pagination across Products, Orders, and Events.
 - [x] **SignalR WebSockets Push:** Added authenticated `/hubs/stockflow` pushing live RabbitMQ consumer updates (`EventReceived`, `AlertUpdated`, `DashboardUpdated`) to connected browsers.
 - [x] **Health Check Observability Dashboard:** Built `/api/health/details` and the frontend **Health Check** dashboard displaying live PostgreSQL active vs max connections (`pg_stat_activity` / `max_connections`), RabbitMQ queue saturation, live API endpoint latency probes, SignalR state, and migration status.
 - [x] **Public Storefront, Guest Cart Transfer, Optional Product Images & Payment Gateway Placeholder:** Made the customer storefront the default home screen without login, added optional product image uploads + per-page/per-product frontend caching, guest shopping cart with automatic transfer to the user account upon login (zero stock allocation while in cart), checkout stock hold with parameterizable 1-hour timeout (`ReservationExpirationWorker`), and a placeholder payment gateway supporting **PIX**, **Boleto**, **Bank Deposit**, and **Credit Card**.
-- [x] **Full Docker Compose Stack & 68 Unit Tests Verified:** All 4 containers (`postgres`, `rabbitmq`, `api`, `frontend`) built from scratch, running healthy with persistent volumes, and verified live end-to-end.
+- [x] **Full 7-Service Docker Compose Stack & 102 xUnit Tests Verified:** All 7 containers (`postgres`, `rabbitmq`, `redis`, `s3`, `api`, `worker`, `frontend`) built from scratch, running healthy with persistent volumes, 91 unit tests + 11 Testcontainers integration & concurrency stress tests passing, and verified live end-to-end.
 
 ---
 
