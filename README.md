@@ -320,7 +320,7 @@ npm run lint
 npm run typecheck
 ```
 
-- **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=latest-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
+- **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=8.0-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
 - **Frontend Linter:** Configured via `frontend/.oxlintrc.json` (157 rules across `react`, `typescript`, `oxc`, `import` including React 19 `rules-of-hooks` & `set-state-in-effect`) and enforced in CI (`npm run lint` with `--deny-warnings` + `npm run typecheck`).
 
 **68 xUnit tests** across 8 suites (**0 warnings, 0 errors**):
@@ -343,3 +343,37 @@ npm run typecheck
 - [x] **Health Check Observability Dashboard:** Built `/api/health/details` and the frontend **Health Check** dashboard displaying live PostgreSQL active vs max connections (`pg_stat_activity` / `max_connections`), RabbitMQ queue saturation, live API endpoint latency probes, SignalR state, and migration status.
 - [x] **Public Storefront, Guest Cart Transfer, Optional Product Images & Payment Gateway Placeholder:** Made the customer storefront the default home screen without login, added optional product image uploads + per-page/per-product frontend caching, guest shopping cart with automatic transfer to the user account upon login (zero stock allocation while in cart), checkout stock hold with parameterizable 1-hour timeout (`ReservationExpirationWorker`), and a placeholder payment gateway supporting **PIX**, **Boleto**, **Bank Deposit**, and **Credit Card**.
 - [x] **Full Docker Compose Stack & 68 Unit Tests Verified:** All 4 containers (`postgres`, `rabbitmq`, `api`, `frontend`) built from scratch, running healthy with persistent volumes, and verified live end-to-end.
+
+---
+
+## TODO — Production-Readiness & Senior Architecture Roadmap
+
+### 1. Concurrency & Consistency / Concorrência e Consistência
+- [ ] **Optimistic/pessimistic concurrency control on stock:** Add PostgreSQL `xmin` concurrency token (`[ConcurrencyCheck]` / `UseXminAsConcurrencyToken()`) or row-level locks (`SELECT ... FOR UPDATE`) on `Product` during `ReserveStock` and `DeductStock` to prevent overselling under concurrent checkouts.
+- [ ] **PostgreSQL Sequence for `OrderNumber`:** Replace `CountAsync() + 1` in `OrderRepository.NextOrderNumberAsync` with a database sequence (`CREATE SEQUENCE`) to prevent duplicate order numbers under concurrency.
+- [ ] **Multi-replica safe background workers:** Use `FOR UPDATE SKIP LOCKED` (or PostgreSQL advisory locks) in `OutboxPublisherWorker` and `ReservationExpirationWorker` so multiple API/worker replicas never process the same records concurrently.
+- [ ] **API Idempotency (`Idempotency-Key`):** Support `Idempotency-Key` headers on `POST /api/checkout/initiate` and `POST /api/checkout/{orderId}/confirm-payment` to make network retries and double-clicks safe.
+
+### 2. Production Security / Segurança em Produção
+- [ ] **Segment SignalR broadcasts by role/user groups:** Replace `Clients.All.SendAsync(...)` in `StockFlowHub` with SignalR Groups (`Admins` for audit/alerts/admin dashboard, `User:{userId}` for customer order updates) so `Customer` users never receive administrative events.
+- [ ] **Rate Limiting & brute-force protection:** Enable ASP.NET Core `AddRateLimiter` (especially on `/api/auth/login` and `/api/auth/register`).
+- [ ] **Fail-fast secret validation on startup:** Remove hardcoded `Jwt:Secret` fallbacks outside `Development` and fail startup if the secret is missing or shorter than 32 bytes.
+- [ ] **Hardened image uploads & Object Storage:** Validate image *magic bytes* (binary signatures) in addition to file extensions, and store uploaded images in S3-compatible object storage (e.g., MinIO / AWS S3) instead of local container disk.
+- [ ] **Refresh Token Reuse Detection (Token Family Revocation):** When a previously rotated refresh token is reused, revoke the entire active token family for that user to mitigate session hijacking.
+
+### 3. Architecture, Messaging & Scale / Arquitetura, Mensageria e Escala
+- [ ] **Extract dedicated `StockFlow.Worker` host:** Decouple `OutboxPublisherWorker`, `RabbitMqConsumerWorker`, and `ReservationExpirationWorker` from `StockFlow.Api` so API and workers scale independently, and add a Redis backplane for SignalR horizontal scaling.
+- [ ] **RabbitMQ retry with backoff & channel pooling:** Add bounded retry with exponential backoff (delayed retry queue/exchange) before sending transient failures to `stockflow.dlq`, and replace per-message `IModel` creation in `RabbitMqEventBus` with a pooled/managed publisher channel.
+- [ ] **Serve Dashboard from `DashboardSnapshot` read model / SQL aggregation:** Update `DashboardService.GetAsync` to read directly from the materialized `DashboardSnapshots` projection (or SQL `SUM`/`COUNT` queries) instead of loading all products into memory.
+- [ ] **Stricter DDD encapsulation:** Change critical entity setters (`Product.StockQuantity`, `Product.ReservedQuantity`, `Order.Status`, `User.Role`) to `private set;` and enforce all state transitions exclusively through domain methods/factories.
+
+### 4. Integration & Concurrency Testing / Testes de Integração e Concorrência
+- [ ] **Testcontainers (PostgreSQL + RabbitMQ):** Add real integration tests running against ephemeral PostgreSQL 16 and RabbitMQ 3.13 containers to validate EF Core migrations, unique/FK constraints, `pg_stat_activity` SQL queries, and real AMQP publish/consume/DLQ flows.
+- [ ] **HTTP pipeline tests (`WebApplicationFactory<Program>`):** Test JWT authentication, `[Authorize(Roles = "Admin")]` (`401`/`403`), multipart image upload, and checkout endpoints end-to-end.
+- [ ] **Concurrency stress tests:** Verify that parallel checkouts competing for the last unit in stock never oversell.
+
+### 5. Observability & Operational Excellence / Observabilidade e Qualidade Operacional
+- [ ] **Distributed tracing & `CorrelationId` (OpenTelemetry + Serilog):** Propagate `TraceId`/`traceparent` and `CorrelationId` from HTTP requests → `OutboxMessages` → RabbitMQ AMQP headers → consumers → structured JSON logs.
+- [ ] **Global exception handling (`IExceptionHandler` + RFC 7807 `ProblemDetails`) & FluentValidation:** Replace repetitive controller `try/catch` blocks with typed domain exceptions (or Result Pattern), centralized `ProblemDetails` responses, and declarative FluentValidation validators.
+- [ ] **Dedicated migration job / advisory lock for multi-replica deploys:** Move `Database.MigrateAsync()` out of concurrent API startup (or guard with a PostgreSQL advisory lock / dedicated init container).
+- [ ] **Kubernetes-style Liveness vs Readiness probes:** Expose `/health/live` (process alive, zero external calls) separately from `/health/ready` (PostgreSQL + RabbitMQ ready) using ASP.NET Core `AddHealthChecks()`.
