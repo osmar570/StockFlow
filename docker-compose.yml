@@ -39,6 +39,20 @@ services:
     networks:
       - stockflow-net
 
+  redis:
+    image: redis:7-alpine
+    container_name: stockflow-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - stockflow-net
+
   s3:
     image: rustfs/rustfs:latest
     container_name: stockflow-s3
@@ -74,7 +88,11 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: http://+:5000
       UseInMemoryDatabase: "false"
+      Workers__RunInApi: "false"
       ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=stockflow;Username=stockflow;Password=stockflow"
+      Redis__Enabled: "true"
+      Redis__ConnectionString: redis:6379
+      Redis__ChannelPrefix: StockFlow
       RabbitMq__Enabled: "true"
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: "5672"
@@ -82,9 +100,14 @@ services:
       RabbitMq__Password: stockflow
       RabbitMq__VirtualHost: "/"
       RabbitMq__Exchange: stockflow.events
+      RabbitMq__RetryExchange: stockflow.retry.exchange
       RabbitMq__DeadLetterExchange: stockflow.dlx
       RabbitMq__DeadLetterQueue: stockflow.dlq
       RabbitMq__OutboxPollingIntervalMs: "3000"
+      RabbitMq__MaxConsumerRetries: "3"
+      RabbitMq__RetryBaseDelayMs: "2000"
+      RabbitMq__MaxPublisherChannels: "8"
+      RabbitMq__ClientProvidedName: stockflow-api
       Checkout__ReservationTimeoutMinutes: "60"
       # Demo only — override with a real secret in production.
       Jwt__Issuer: StockFlow
@@ -111,6 +134,8 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      redis:
+        condition: service_healthy
       s3:
         condition: service_healthy
     healthcheck:
@@ -125,6 +150,47 @@ services:
       timeout: 5s
       retries: 15
       start_period: 5s
+    restart: unless-stopped
+    networks:
+      - stockflow-net
+
+  worker:
+    build:
+      context: .
+      dockerfile: src/StockFlow.Worker/Dockerfile
+    container_name: stockflow-worker
+    environment:
+      DOTNET_ENVIRONMENT: Development
+      UseInMemoryDatabase: "false"
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=stockflow;Username=stockflow;Password=stockflow"
+      Checkout__ReservationTimeoutMinutes: "60"
+      Redis__Enabled: "true"
+      Redis__ConnectionString: redis:6379
+      Redis__ChannelPrefix: StockFlow
+      RabbitMq__Enabled: "true"
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__Username: stockflow
+      RabbitMq__Password: stockflow
+      RabbitMq__VirtualHost: "/"
+      RabbitMq__Exchange: stockflow.events
+      RabbitMq__RetryExchange: stockflow.retry.exchange
+      RabbitMq__DeadLetterExchange: stockflow.dlx
+      RabbitMq__DeadLetterQueue: stockflow.dlq
+      RabbitMq__OutboxPollingIntervalMs: "1000"
+      RabbitMq__MaxConsumerRetries: "3"
+      RabbitMq__RetryBaseDelayMs: "2000"
+      RabbitMq__MaxPublisherChannels: "8"
+      RabbitMq__ClientProvidedName: stockflow-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - stockflow-net

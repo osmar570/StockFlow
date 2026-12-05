@@ -221,18 +221,18 @@ public class EventProcessingService
 
     public async Task HandleDashboardProjectionAsync(EventEnvelope envelope, CancellationToken ct = default)
     {
-        var products = await _products.ListAsync(null, null, false, ct);
+        var metrics = await _products.GetInventoryMetricsAsync(ct);
         var ordersCount = await _orders.CountAsync(null, null, ct);
         var activeAlerts = await _alerts.CountActiveAsync(ct);
 
         var snapshot = new DashboardSnapshot
         {
             Id = 1,
-            ProductsCount = products.Count,
-            LowStockCount = products.Count(p => p.IsLowStock),
+            ProductsCount = metrics.ProductsCount,
+            LowStockCount = metrics.LowStockCount,
             OrdersCount = ordersCount,
             ActiveAlertsCount = activeAlerts,
-            TotalStockValue = products.Sum(p => p.Price * p.StockQuantity),
+            TotalStockValue = metrics.TotalStockValue,
             UpdatedAt = DateTime.UtcNow
         };
 

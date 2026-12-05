@@ -144,14 +144,7 @@ public class AuthService : IAuthService
         if (await _users.GetByEmailAsync(email, ct) is not null)
             throw new InvalidOperationException($"Email '{email}' is already registered.");
 
-        var user = new User
-        {
-            Username = username,
-            Email = email,
-            PasswordHash = _hasher.Hash(password),
-            Role = "Customer",
-            IsActive = true
-        };
+        var user = User.Create(username, email, _hasher.Hash(password), role: "Customer", isActive: true);
         user.MarkRegistered();
 
         await _users.AddAsync(user, ct);

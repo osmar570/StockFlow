@@ -26,7 +26,7 @@ public class Order : AggregateRoot
     public Guid Id { get; set; } = Guid.NewGuid();
     public string OrderNumber { get; set; } = string.Empty;
     public Guid? UserId { get; set; }
-    public OrderStatus Status { get; set; } = OrderStatus.Created;
+    public OrderStatus Status { get; private set; } = OrderStatus.Created;
     public PaymentMethod? PaymentMethod { get; set; }
     public DateTime? PaymentExpiresAt { get; set; }
     public DateTime? PaidAt { get; set; }

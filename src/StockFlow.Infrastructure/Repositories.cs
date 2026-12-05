@@ -220,6 +220,14 @@ public class ProductRepository : IProductRepository
         return Task.CompletedTask;
     }
 
+    public async Task<ProductInventoryMetrics> GetInventoryMetricsAsync(CancellationToken ct = default)
+    {
+        var totalProducts = await _db.Products.CountAsync(ct);
+        var lowStockCount = await _db.Products.CountAsync(p => p.StockQuantity - p.ReservedQuantity <= p.MinimumStock, ct);
+        var totalStockValue = await _db.Products.SumAsync(p => (decimal?)(p.Price * p.StockQuantity), ct) ?? 0m;
+        return new ProductInventoryMetrics(totalProducts, lowStockCount, totalStockValue);
+    }
+
     public Task<int> CountAsync(CancellationToken ct = default) => _db.Products.CountAsync(ct);
 }
 

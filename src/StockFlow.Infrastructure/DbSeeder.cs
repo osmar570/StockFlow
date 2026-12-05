@@ -36,24 +36,10 @@ public static class DbSeeder
         if (!await db.Users.AnyAsync())
         {
             var seedUser = demoUser ?? new DemoUserSettings();
-            var admin = new User
-            {
-                Username = seedUser.Username,
-                Email = seedUser.Email,
-                PasswordHash = hasher.Hash(seedUser.Password),
-                Role = "Admin",
-                IsActive = true
-            };
+            var admin = User.Create(seedUser.Username, seedUser.Email, hasher.Hash(seedUser.Password), role: "Admin");
             admin.MarkRegistered();
 
-            var customer = new User
-            {
-                Username = "cliente",
-                Email = "cliente@stockflow.local",
-                PasswordHash = hasher.Hash("cliente123"),
-                Role = "Customer",
-                IsActive = true
-            };
+            var customer = User.Create("cliente", "cliente@stockflow.local", hasher.Hash("cliente123"), role: "Customer");
             customer.MarkRegistered();
 
             await db.Users.AddRangeAsync(admin, customer);
@@ -63,14 +49,7 @@ public static class DbSeeder
         }
         else if (!await db.Users.AnyAsync(u => u.Role == "Customer"))
         {
-            var customer = new User
-            {
-                Username = "cliente",
-                Email = "cliente@stockflow.local",
-                PasswordHash = hasher.Hash("cliente123"),
-                Role = "Customer",
-                IsActive = true
-            };
+            var customer = User.Create("cliente", "cliente@stockflow.local", hasher.Hash("cliente123"), role: "Customer");
             customer.MarkRegistered();
             await db.Users.AddAsync(customer);
             db.StageDomainEventsToOutbox();
@@ -101,12 +80,12 @@ public static class DbSeeder
 
             var products = new List<Product>
             {
-                new() { Name = "Mechanical Keyboard", Sku = "KB-001", Category = "Peripherals", CategoryId = catMap.GetValueOrDefault("Peripherals"), Price = 349.90m, StockQuantity = 24, MinimumStock = 5 },
-                new() { Name = "Wireless Mouse", Sku = "MS-002", Category = "Peripherals", CategoryId = catMap.GetValueOrDefault("Peripherals"), Price = 129.90m, StockQuantity = 3, MinimumStock = 10 },
-                new() { Name = "27\" Monitor", Sku = "MN-003", Category = "Displays", CategoryId = catMap.GetValueOrDefault("Displays"), Price = 1199.00m, StockQuantity = 12, MinimumStock = 4 },
-                new() { Name = "USB-C Hub", Sku = "HB-004", Category = "Accessories", CategoryId = catMap.GetValueOrDefault("Accessories"), Price = 199.90m, StockQuantity = 40, MinimumStock = 8 },
-                new() { Name = "Laptop Stand", Sku = "LS-005", Category = "Accessories", CategoryId = catMap.GetValueOrDefault("Accessories"), Price = 249.00m, StockQuantity = 0, MinimumStock = 5 },
-                new() { Name = "Webcam HD", Sku = "WC-006", Category = "Peripherals", CategoryId = catMap.GetValueOrDefault("Peripherals"), Price = 299.90m, StockQuantity = 15, MinimumStock = 5 },
+                Product.Create("Mechanical Keyboard", "KB-001", "Peripherals", 349.90m, 24, 5, catMap.GetValueOrDefault("Peripherals")),
+                Product.Create("Wireless Mouse", "MS-002", "Peripherals", 129.90m, 3, 10, catMap.GetValueOrDefault("Peripherals")),
+                Product.Create("27\" Monitor", "MN-003", "Displays", 1199.00m, 12, 4, catMap.GetValueOrDefault("Displays")),
+                Product.Create("USB-C Hub", "HB-004", "Accessories", 199.90m, 40, 8, catMap.GetValueOrDefault("Accessories")),
+                Product.Create("Laptop Stand", "LS-005", "Accessories", 249.00m, 0, 5, catMap.GetValueOrDefault("Accessories")),
+                Product.Create("Webcam HD", "WC-006", "Peripherals", 299.90m, 15, 5, catMap.GetValueOrDefault("Peripherals")),
             };
 
             foreach (var product in products)

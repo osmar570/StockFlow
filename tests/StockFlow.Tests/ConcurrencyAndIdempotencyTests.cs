@@ -38,7 +38,7 @@ public class ConcurrencyAndIdempotencyTests : IDisposable
     [Fact]
     public void Product_ConcurrencyStamp_RefreshesOnEveryMutation()
     {
-        var p = new Product { Name = "Mouse", Sku = "MS-1", Category = "Peripherals", Price = 50m, StockQuantity = 10, MinimumStock = 2 };
+        var p = Product.Create("Mouse", "MS-1", "Peripherals", 50m, 10, 2);
         var s0 = p.ConcurrencyStamp;
 
         p.UpdateDetails("Mouse Pro", "MS-1", "Peripherals", 60m, 10, 2);

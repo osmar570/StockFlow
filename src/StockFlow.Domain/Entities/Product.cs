@@ -13,12 +13,48 @@ public class Product : AggregateRoot
     public Category? CategoryEntity { get; set; }
     public string? ImageUrl { get; set; }
     public decimal Price { get; set; }
-    public int StockQuantity { get; set; }
-    public int ReservedQuantity { get; set; }
+    public int StockQuantity { get; private set; }
+    public int ReservedQuantity { get; private set; }
     public int MinimumStock { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+
+    /// <summary>Factory enforcing domain invariants when creating a new product.</summary>
+    public static Product Create(
+        string name,
+        string sku,
+        string category,
+        decimal price,
+        int stockQuantity,
+        int minimumStock,
+        Guid? categoryId = null,
+        string? imageUrl = null)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Name is required.", nameof(name));
+        if (string.IsNullOrWhiteSpace(sku))
+            throw new ArgumentException("SKU is required.", nameof(sku));
+        if (price < 0)
+            throw new ArgumentException("Price cannot be negative.", nameof(price));
+        if (stockQuantity < 0)
+            throw new ArgumentException("Stock quantity cannot be negative.", nameof(stockQuantity));
+        if (minimumStock < 0)
+            throw new ArgumentException("Minimum stock cannot be negative.", nameof(minimumStock));
+
+        return new Product
+        {
+            Name = name.Trim(),
+            Sku = sku.Trim(),
+            Category = category?.Trim() ?? string.Empty,
+            CategoryId = categoryId,
+            ImageUrl = string.IsNullOrWhiteSpace(imageUrl) ? null : imageUrl.Trim(),
+            Price = price,
+            StockQuantity = stockQuantity,
+            ReservedQuantity = 0,
+            MinimumStock = minimumStock
+        };
+    }
 
     /// <summary>Refreshes the optimistic concurrency token whenever mutable state changes.</summary>
     private void Touch()

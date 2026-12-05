@@ -72,12 +72,7 @@ public class SecurityHardeningTests : IDisposable
     [Fact]
     public void JwtTokenService_DoesNotFallbackWhenSecretIsMissingOrTooShort()
     {
-        var user = new StockFlow.Domain.Entities.User
-        {
-            Username = "alice",
-            Email = "alice@stockflow.local",
-            Role = "Customer"
-        };
+        var user = StockFlow.Domain.Entities.User.Create("alice", "alice@stockflow.local", "hash", role: "Customer");
 
         var emptyTokenSvc = new JwtTokenService(Options.Create(new JwtSettings { Secret = "" }));
         Assert.Throws<InvalidOperationException>(() => emptyTokenSvc.CreateAccessToken(user));

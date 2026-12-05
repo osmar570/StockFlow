@@ -128,17 +128,15 @@ public class ProductService
 
         var (categoryId, categoryName) = await ResolveCategoryAsync(request.CategoryId, request.Category, ct);
 
-        var product = new Product
-        {
-            Name = request.Name.Trim(),
-            Sku = request.Sku.Trim(),
-            Category = categoryName,
-            CategoryId = categoryId,
-            ImageUrl = string.IsNullOrWhiteSpace(request.ImageUrl) ? null : request.ImageUrl.Trim(),
-            Price = request.Price,
-            StockQuantity = request.StockQuantity,
-            MinimumStock = request.MinimumStock
-        };
+        var product = Product.Create(
+            request.Name,
+            request.Sku,
+            categoryName,
+            request.Price,
+            request.StockQuantity,
+            request.MinimumStock,
+            categoryId,
+            request.ImageUrl);
         product.MarkCreated();
 
         await _products.AddAsync(product, ct);
@@ -344,34 +342,61 @@ public class DashboardService
     private readonly IStockAlertRepository _alerts;
     private readonly IEventLogRepository _eventLogs;
     private readonly IBrokerHealthChecker _brokerHealth;
+    private readonly IDashboardSnapshotRepository? _snapshots;
 
     public DashboardService(
         IProductRepository products,
         IOrderRepository orders,
         IStockAlertRepository alerts,
         IEventLogRepository eventLogs,
-        IBrokerHealthChecker brokerHealth)
+        IBrokerHealthChecker brokerHealth,
+        IDashboardSnapshotRepository? snapshots = null)
     {
         _products = products;
         _orders = orders;
         _alerts = alerts;
         _eventLogs = eventLogs;
         _brokerHealth = brokerHealth;
+        _snapshots = snapshots;
     }
 
     public async Task<DashboardDto> GetAsync(DateTime? from, DateTime? to, CancellationToken ct = default)
     {
-        var all = await _products.ListAsync(null, null, false, ct);
-        var lowStock = all.Where(p => p.IsLowStock).Select(ProductDto.From).ToList();
+        var lowStock = (await _products.ListAsync(null, null, lowStockOnly: true, ct))
+            .Select(ProductDto.From)
+            .ToList();
+        var processedEvents = await _eventLogs.CountAsync(ct);
+        var brokerStatus = _brokerHealth.GetStatus();
+
+        // When no date filter is specified, serve counts and totals directly from the materialized DashboardSnapshot read model
+        if (from is null && to is null && _snapshots is not null)
+        {
+            var snapshot = await _snapshots.GetAsync(ct);
+            if (snapshot is not null)
+            {
+                return new DashboardDto(
+                    ProductsCount: snapshot.ProductsCount,
+                    LowStockCount: snapshot.LowStockCount,
+                    OrdersCount: snapshot.OrdersCount,
+                    TotalStockValue: snapshot.TotalStockValue,
+                    LowStockProducts: lowStock,
+                    ActiveAlertsCount: snapshot.ActiveAlertsCount,
+                    ProcessedEventsCount: processedEvents,
+                    BrokerStatus: brokerStatus);
+            }
+        }
+
+        // Date-filtered queries or cold start before first projection use SQL aggregations (never full-table load)
+        var metrics = await _products.GetInventoryMetricsAsync(ct);
         return new DashboardDto(
-            ProductsCount: all.Count,
-            LowStockCount: lowStock.Count,
+            ProductsCount: metrics.ProductsCount,
+            LowStockCount: metrics.LowStockCount,
             OrdersCount: await _orders.CountAsync(from, to, ct),
-            TotalStockValue: all.Sum(p => p.Price * p.StockQuantity),
+            TotalStockValue: metrics.TotalStockValue,
             LowStockProducts: lowStock,
             ActiveAlertsCount: await _alerts.CountActiveAsync(ct),
-            ProcessedEventsCount: await _eventLogs.CountAsync(ct),
-            BrokerStatus: _brokerHealth.GetStatus());
+            ProcessedEventsCount: processedEvents,
+            BrokerStatus: brokerStatus);
     }
 }
 

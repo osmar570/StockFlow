@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -51,7 +52,8 @@ public sealed class RabbitMqConnectionProvider : IBrokerHealthChecker, IDisposab
                 RequestedConnectionTimeout = TimeSpan.FromSeconds(10)
             };
 
-            _connection = factory.CreateConnection("stockflow-api");
+            _connection = factory.CreateConnection(
+                string.IsNullOrWhiteSpace(_settings.ClientProvidedName) ? "stockflow-app" : _settings.ClientProvidedName);
             _topologyDeclared = false;
             EnsureTopology(_connection);
             if (_logger.IsEnabled(LogLevel.Information))
@@ -76,7 +78,14 @@ public sealed class RabbitMqConnectionProvider : IBrokerHealthChecker, IDisposab
             durable: true,
             autoDelete: false);
 
-        // Dead-letter exchange & queue for failed messages
+        // Direct exchange routing failed deliveries into per-queue delayed retry queues
+        channel.ExchangeDeclare(
+            exchange: _settings.RetryExchange,
+            type: ExchangeType.Direct,
+            durable: true,
+            autoDelete: false);
+
+        // Dead-letter exchange & queue for failed messages after retries are exhausted
         channel.ExchangeDeclare(
             exchange: _settings.DeadLetterExchange,
             type: ExchangeType.Fanout,
@@ -117,6 +126,23 @@ public sealed class RabbitMqConnectionProvider : IBrokerHealthChecker, IDisposab
         {
             channel.QueueBind(queueName, _settings.Exchange, key);
         }
+
+        // Companion delayed retry queue: expired messages dead-letter back exclusively to the originating queue
+        var retryQueue = RabbitMqQueues.RetryQueueFor(queueName);
+        var retryArgs = new Dictionary<string, object>
+        {
+            ["x-dead-letter-exchange"] = string.Empty,
+            ["x-dead-letter-routing-key"] = queueName
+        };
+
+        channel.QueueDeclare(
+            queue: retryQueue,
+            durable: true,
+            exclusive: false,
+            autoDelete: false,
+            arguments: retryArgs);
+
+        channel.QueueBind(retryQueue, _settings.RetryExchange, queueName);
     }
 
     public string GetStatus()
@@ -177,54 +203,113 @@ public sealed class RabbitMqConnectionProvider : IBrokerHealthChecker, IDisposab
     }
 }
 
-/// <summary>Publishes event envelopes to the RabbitMQ topic exchange with publisher confirms.</summary>
-public sealed class RabbitMqEventBus : IEventBus
+/// <summary>Publishes event envelopes to the RabbitMQ topic exchange using a bounded pool of confirm-enabled channels.</summary>
+public sealed class RabbitMqEventBus : IEventBus, IDisposable
 {
     private readonly RabbitMqConnectionProvider _provider;
     private readonly ILogger<RabbitMqEventBus> _logger;
+    private readonly ConcurrentBag<IModel> _channelPool = new();
+    private readonly SemaphoreSlim _poolGate;
+    private volatile bool _disposed;
 
     public RabbitMqEventBus(RabbitMqConnectionProvider provider, ILogger<RabbitMqEventBus> logger)
     {
         _provider = provider;
         _logger = logger;
+        var maxChannels = Math.Clamp(provider.Settings.MaxPublisherChannels, 1, 64);
+        _poolGate = new SemaphoreSlim(maxChannels, maxChannels);
     }
 
-    public Task PublishAsync(EventEnvelope envelope, CancellationToken ct = default)
+    public int PooledChannelCount => _channelPool.Count;
+
+    public async Task PublishAsync(EventEnvelope envelope, CancellationToken ct = default)
     {
-        var connection = _provider.GetConnection();
-        using var channel = connection.CreateModel();
-        channel.ConfirmSelect();
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var props = channel.CreateBasicProperties();
-        props.Persistent = true;
-        props.DeliveryMode = 2;
-        props.ContentType = "application/json";
-        props.MessageId = envelope.EventId.ToString();
-        props.Type = envelope.EventType;
-        props.Timestamp = new AmqpTimestamp(new DateTimeOffset(envelope.OccurredAt).ToUnixTimeSeconds());
-        props.Headers = new Dictionary<string, object>
+        await _poolGate.WaitAsync(ct);
+        IModel? channel = null;
+        var healthy = false;
+        try
         {
-            ["routing-key"] = envelope.RoutingKey,
-            ["occurred-at"] = envelope.OccurredAt.ToString("O")
-        };
+            channel = RentOrCreateChannel();
 
-        var body = Encoding.UTF8.GetBytes(envelope.Payload);
+            var props = channel.CreateBasicProperties();
+            props.Persistent = true;
+            props.DeliveryMode = 2;
+            props.ContentType = "application/json";
+            props.MessageId = envelope.EventId.ToString();
+            props.Type = envelope.EventType;
+            props.Timestamp = new AmqpTimestamp(new DateTimeOffset(envelope.OccurredAt).ToUnixTimeSeconds());
+            props.Headers = new Dictionary<string, object>
+            {
+                ["routing-key"] = envelope.RoutingKey,
+                [RabbitMqRetryPolicy.OriginalRoutingKeyHeader] = envelope.RoutingKey,
+                ["occurred-at"] = envelope.OccurredAt.ToString("O")
+            };
 
-        channel.BasicPublish(
-            exchange: _provider.Settings.Exchange,
-            routingKey: envelope.RoutingKey,
-            mandatory: false,
-            basicProperties: props,
-            body: body);
+            var body = Encoding.UTF8.GetBytes(envelope.Payload);
 
-        channel.WaitForConfirmsOrDie(TimeSpan.FromSeconds(5));
+            channel.BasicPublish(
+                exchange: _provider.Settings.Exchange,
+                routingKey: envelope.RoutingKey,
+                mandatory: false,
+                basicProperties: props,
+                body: body);
 
-        if (_logger.IsEnabled(LogLevel.Information))
+            channel.WaitForConfirmsOrDie(TimeSpan.FromSeconds(5));
+            healthy = true;
+
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation("Published event {EventType} ({EventId}) to exchange {Exchange} with routing key {RoutingKey}",
+                    envelope.EventType, envelope.EventId, _provider.Settings.Exchange, envelope.RoutingKey);
+            }
+        }
+        finally
         {
-            _logger.LogInformation("Published event {EventType} ({EventId}) to exchange {Exchange} with routing key {RoutingKey}",
-                envelope.EventType, envelope.EventId, _provider.Settings.Exchange, envelope.RoutingKey);
+            if (channel is not null)
+            {
+                if (healthy && channel.IsOpen && !_disposed)
+                {
+                    _channelPool.Add(channel);
+                }
+                else
+                {
+                    try { channel.Dispose(); } catch { }
+                }
+            }
+
+            _poolGate.Release();
+        }
+    }
+
+    private IModel RentOrCreateChannel()
+    {
+        while (_channelPool.TryTake(out var existing))
+        {
+            if (existing.IsOpen)
+                return existing;
+
+            try { existing.Dispose(); } catch { }
         }
 
-        return Task.CompletedTask;
+        var connection = _provider.GetConnection();
+        var created = connection.CreateModel();
+        created.ConfirmSelect();
+        return created;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        while (_channelPool.TryTake(out var channel))
+        {
+            try { channel.Close(); } catch { }
+            try { channel.Dispose(); } catch { }
+        }
+
+        _poolGate.Dispose();
     }
 }

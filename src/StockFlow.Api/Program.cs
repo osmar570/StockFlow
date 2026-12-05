@@ -6,6 +6,7 @@ using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using StackExchange.Redis;
 using StockFlow.Api.Hubs;
 using StockFlow.Application;
 using StockFlow.Application.Events;
@@ -15,7 +16,16 @@ using StockFlow.Infrastructure.Messaging;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddControllers();
-builder.Services.AddSignalR();
+var signalRBuilder = builder.Services.AddSignalR();
+var redisSettings = builder.Configuration.GetSection("Redis").Get<RedisSettings>() ?? new RedisSettings();
+if (redisSettings.Enabled && !string.IsNullOrWhiteSpace(redisSettings.ConnectionString))
+{
+    signalRBuilder.AddStackExchangeRedis(redisSettings.ConnectionString, o =>
+    {
+        o.Configuration.ChannelPrefix = RedisChannel.Literal(redisSettings.ChannelPrefix);
+        o.Configuration.AbortOnConnectFail = false;
+    });
+}
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =>
 {
@@ -41,7 +51,13 @@ builder.Services.AddSwaggerGen(c =>
 
 // Register SignalR real-time notifier before AddInfrastructure so it overrides NullRealtimeNotifier
 builder.Services.AddSingleton<IRealtimeNotifier, SignalRRealtimeNotifier>();
-builder.Services.AddInfrastructure(builder.Configuration);
+var runWorkersInApi = builder.Configuration.GetValue<bool>("Workers:RunInApi", true);
+builder.Services.AddInfrastructure(builder.Configuration, registerBackgroundWorkers: runWorkersInApi);
+
+if (!runWorkersInApi && redisSettings.Enabled && !string.IsNullOrWhiteSpace(redisSettings.ConnectionString))
+{
+    builder.Services.AddHostedService<RedisRealtimeRelayService>();
+}
 
 builder.Services.AddScoped<CategoryService>();
 builder.Services.AddScoped<ProductService>();

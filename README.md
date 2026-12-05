@@ -236,8 +236,10 @@ docker compose up --build
 Services available as soon as the stack is healthy:
 
 - **Frontend (Storefront + Admin Portal):** http://localhost:3000
-- **Backend API & SignalR Hub:** http://localhost:5000 — Swagger at http://localhost:5000/swagger — Hub at `ws://localhost:5000/hubs/stockflow`
+- **Backend API & SignalR Hub (with Redis Backplane):** http://localhost:5000 — Swagger at http://localhost:5000/swagger — Hub at `ws://localhost:5000/hubs/stockflow`
+- **Dedicated Background Worker (`StockFlow.Worker`):** Runs `OutboxPublisherWorker`, `RabbitMqConsumerWorker` (with exponential-backoff retry queues), and `ReservationExpirationWorker` independently of the HTTP API
 - **Health Check:** http://localhost:5000/api/health
+- **Redis 7 (SignalR Backplane & Outbox Wakeup):** `localhost:6379`
 - **S3 Object Storage (RustFS):** API at http://localhost:9000 — Console at http://localhost:9001 (`stockflow` / `stockflow123`)
 - **RabbitMQ Management UI:** http://localhost:15672 (`stockflow` / `stockflow`)
 - **PostgreSQL 16:** `localhost:5432` (`stockflow` / `stockflow` / db `stockflow`)
@@ -326,7 +328,8 @@ npm run typecheck
 - **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=8.0-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
 - **Frontend Linter:** Configured via `frontend/.oxlintrc.json` (157 rules across `react`, `typescript`, `oxc`, `import` including React 19 `rules-of-hooks` & `set-state-in-effect`) and enforced in CI (`npm run lint` with `--deny-warnings` + `npm run typecheck`).
 
-**80 xUnit tests** across 10 suites (**0 warnings, 0 errors**):
+**86 xUnit tests** across 11 suites (**0 warnings, 0 errors**):
+- **`ArchitectureAndScaleTests` (6):** reflection-verified DDD encapsulation (`private set;` on `Product.StockQuantity`/`ReservedQuantity`, `Order.Status`, `User.Role` + invariant factories), `DashboardService` reading directly from `DashboardSnapshot` read model (and SQL aggregates on date filters), `ProductRepository.GetInventoryMetricsAsync`, `RabbitMqRetryPolicy` exponential backoff & header preservation, companion retry queue naming, and resilient cross-process `OutboxSignal` wakeups.
 - **`SecurityHardeningTests` (7):** fail-fast `JwtSecretValidator` (empty, short < 32 bytes, dev placeholder rejected outside `Development`), removal of hardcoded `JwtTokenService` fallback, refresh token reuse detection revoking the full token family without affecting other user sessions, `ImageUploadValidator` binary magic-bytes validation & extension mismatch rejection, `S3ImageStorageService` public URL builder, and idempotent per-user SignalR order lifecycle notifications.
 - **`ConcurrencyAndIdempotencyTests` (5):** `Product.ConcurrencyStamp` token refresh on every mutation, optimistic `ConcurrencyConflictException` on stale stamp, `IdempotencyService` checkout replay without double stock hold, `409 Conflict` on key reuse with different payload, and per-user/endpoint isolation.
 - **`ProductTests` (7)** & **`DomainEventsAndEntitiesTests` (8):** stock deduction/restoration, reservation holds, low-stock flags, order totals and transitions, `Category`/`User`/`RefreshToken` invariants, and all domain events.
@@ -367,10 +370,10 @@ npm run typecheck
 - [x] **Refresh Token Reuse Detection (Token Family Revocation):** Added `RefreshToken.FamilyId` + `RevocationReason` (EF Core Migration #4); presenting any already-revoked refresh token immediately revokes all active tokens in that session's family without impacting other logged-in devices.
 
 ### 3. Architecture, Messaging & Scale / Arquitetura, Mensageria e Escala
-- [ ] **Extract dedicated `StockFlow.Worker` host:** Decouple `OutboxPublisherWorker`, `RabbitMqConsumerWorker`, and `ReservationExpirationWorker` from `StockFlow.Api` so API and workers scale independently, and add a Redis backplane for SignalR horizontal scaling.
-- [ ] **RabbitMQ retry with backoff & channel pooling:** Add bounded retry with exponential backoff (delayed retry queue/exchange) before sending transient failures to `stockflow.dlq`, and replace per-message `IModel` creation in `RabbitMqEventBus` with a pooled/managed publisher channel.
-- [ ] **Serve Dashboard from `DashboardSnapshot` read model / SQL aggregation:** Update `DashboardService.GetAsync` to read directly from the materialized `DashboardSnapshots` projection (or SQL `SUM`/`COUNT` queries) instead of loading all products into memory.
-- [ ] **Stricter DDD encapsulation:** Change critical entity setters (`Product.StockQuantity`, `Product.ReservedQuantity`, `Order.Status`, `User.Role`) to `private set;` and enforce all state transitions exclusively through domain methods/factories.
+- [x] **Extract dedicated `StockFlow.Worker` host:** Decoupled `OutboxPublisherWorker`, `RabbitMqConsumerWorker`, and `ReservationExpirationWorker` into a standalone `StockFlow.Worker` .NET Generic Host (`src/StockFlow.Worker/` + `docker-compose.yml` `worker` service), added Redis 7 + SignalR Redis Backplane (`AddStackExchangeRedis`) for horizontal API scaling, cross-process Redis outbox wakeups, and atomic worker-to-API realtime relay (`RedisRealtimeNotifier` → `RedisRealtimeRelayService`).
+- [x] **RabbitMQ retry with backoff & channel pooling:** Added `stockflow.retry.exchange` + per-queue companion delayed retry queues (`*.retry`) with bounded exponential backoff (`2s → 4s → 8s`, preserving original routing keys) before routing exhausted messages to `stockflow.dlq`, and replaced per-message `IModel` creation in `RabbitMqEventBus` with a bounded confirm-enabled publisher channel pool.
+- [x] **Serve Dashboard from `DashboardSnapshot` read model / SQL aggregation:** Updated `DashboardService.GetAsync` to serve unfiltered metrics directly from the materialized `DashboardSnapshots` projection and use database-side SQL aggregations (`GetInventoryMetricsAsync`) for date-filtered queries and `HandleDashboardProjectionAsync` (zero full-table product loads).
+- [x] **Stricter DDD encapsulation:** Changed `Product.StockQuantity`, `Product.ReservedQuantity`, `Order.Status`, and `User.Role` to `private set;` and added invariant-enforcing domain factories (`Product.Create`, `User.Create`) so all state transitions go strictly through domain methods.
 
 ### 4. Integration & Concurrency Testing / Testes de Integração e Concorrência
 - [ ] **Testcontainers (PostgreSQL + RabbitMQ):** Add real integration tests running against ephemeral PostgreSQL 16 and RabbitMQ 3.13 containers to validate EF Core migrations, unique/FK constraints, `pg_stat_activity` SQL queries, and real AMQP publish/consume/DLQ flows.

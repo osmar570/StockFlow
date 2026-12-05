@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -229,16 +230,17 @@ public sealed class RabbitMqConsumerWorker : BackgroundService
         var consumer = new AsyncEventingBasicConsumer(channel);
         consumer.Received += async (_, ea) =>
         {
+            var routingKey = RabbitMqRetryPolicy.ResolveOriginalRoutingKey(ea.RoutingKey, ea.BasicProperties?.Headers);
             try
             {
                 var payload = Encoding.UTF8.GetString(ea.Body.ToArray());
                 var eventId = Guid.TryParse(ea.BasicProperties?.MessageId, out var parsed)
                     ? parsed
                     : Guid.NewGuid();
-                var eventType = ea.BasicProperties?.Type ?? ea.RoutingKey;
+                var eventType = ea.BasicProperties?.Type ?? routingKey;
                 var occurredAt = ExtractOccurredAt(ea);
 
-                var envelope = new EventEnvelope(eventId, eventType, ea.RoutingKey, payload, occurredAt);
+                var envelope = new EventEnvelope(eventId, eventType, routingKey, payload, occurredAt);
 
                 using var scope = _scopeFactory.CreateScope();
                 var processor = scope.ServiceProvider.GetRequiredService<EventProcessingService>();
@@ -248,13 +250,78 @@ public sealed class RabbitMqConsumerWorker : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error processing RabbitMQ message from queue {Queue} (routing key {RoutingKey}). Sending to DLQ.",
-                    queueName, ea.RoutingKey);
-                channel.BasicNack(ea.DeliveryTag, multiple: false, requeue: false);
+                var retryCount = RabbitMqRetryPolicy.GetRetryCount(ea.BasicProperties?.Headers);
+                if (RabbitMqRetryPolicy.ShouldRetry(retryCount, _provider.Settings.MaxConsumerRetries))
+                {
+                    var nextAttempt = retryCount + 1;
+                    var delayMs = RabbitMqRetryPolicy.ComputeBackoffDelayMs(nextAttempt, _provider.Settings.RetryBaseDelayMs);
+
+                    PublishToRetryQueue(channel, queueName, routingKey, ea, nextAttempt, delayMs, ex.Message);
+                    channel.BasicAck(ea.DeliveryTag, multiple: false);
+
+                    if (_logger.IsEnabled(LogLevel.Warning))
+                    {
+                        _logger.LogWarning(
+                            ex,
+                            "Consumer failure on queue {Queue} (routing key {RoutingKey}). Scheduled retry {Attempt}/{Max} after {DelayMs}ms.",
+                            queueName,
+                            routingKey,
+                            nextAttempt,
+                            _provider.Settings.MaxConsumerRetries,
+                            delayMs);
+                    }
+                }
+                else
+                {
+                    _logger.LogError(
+                        ex,
+                        "Consumer failure on queue {Queue} (routing key {RoutingKey}) exhausted {Max} retries. Routing to DLQ.",
+                        queueName,
+                        routingKey,
+                        _provider.Settings.MaxConsumerRetries);
+                    channel.BasicNack(ea.DeliveryTag, multiple: false, requeue: false);
+                }
             }
         };
 
         channel.BasicConsume(queue: queueName, autoAck: false, consumer: consumer);
+    }
+
+    private void PublishToRetryQueue(
+        IModel channel,
+        string queueName,
+        string originalRoutingKey,
+        BasicDeliverEventArgs ea,
+        int nextAttempt,
+        int delayMs,
+        string errorMessage)
+    {
+        var props = channel.CreateBasicProperties();
+        props.Persistent = true;
+        props.DeliveryMode = 2;
+        props.ContentType = ea.BasicProperties?.ContentType ?? "application/json";
+        props.MessageId = ea.BasicProperties?.MessageId ?? Guid.NewGuid().ToString();
+        props.Type = ea.BasicProperties?.Type ?? originalRoutingKey;
+        if (ea.BasicProperties is not null)
+            props.Timestamp = ea.BasicProperties.Timestamp;
+        props.Expiration = delayMs.ToString(CultureInfo.InvariantCulture);
+
+        var headers = ea.BasicProperties?.Headers is not null
+            ? new Dictionary<string, object>(ea.BasicProperties.Headers)
+            : new Dictionary<string, object>();
+
+        headers[RabbitMqRetryPolicy.RetryCountHeader] = nextAttempt;
+        headers[RabbitMqRetryPolicy.OriginalRoutingKeyHeader] = originalRoutingKey;
+        headers["routing-key"] = originalRoutingKey;
+        headers[RabbitMqRetryPolicy.LastErrorHeader] = errorMessage.Length > 300 ? errorMessage[..300] : errorMessage;
+        props.Headers = headers;
+
+        channel.BasicPublish(
+            exchange: _provider.Settings.RetryExchange,
+            routingKey: queueName,
+            mandatory: false,
+            basicProperties: props,
+            body: ea.Body);
     }
 
     private static DateTime ExtractOccurredAt(BasicDeliverEventArgs ea)

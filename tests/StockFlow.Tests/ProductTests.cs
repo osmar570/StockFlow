@@ -4,15 +4,8 @@ namespace StockFlow.Tests;
 
 public class ProductTests
 {
-    private static Product Sample(int stock = 10, int minimum = 5) => new()
-    {
-        Name = "Wireless Mouse",
-        Sku = "MS-002",
-        Category = "Peripherals",
-        Price = 129.90m,
-        StockQuantity = stock,
-        MinimumStock = minimum
-    };
+    private static Product Sample(int stock = 10, int minimum = 5) =>
+        Product.Create("Wireless Mouse", "MS-002", "Peripherals", 129.90m, stock, minimum);
 
     [Fact]
     public void IsLowStock_WhenStockAtOrBelowMinimum_ReturnsTrue()

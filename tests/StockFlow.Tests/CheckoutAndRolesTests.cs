@@ -167,8 +167,8 @@ public class CheckoutAndRolesTests : IDisposable
     [Fact]
     public async Task UserManagementService_PromotesDemotesAndProtectsLastAdmin()
     {
-        var admin = new User { Username = "admin1", Email = "admin1@local", PasswordHash = "h", Role = "Admin" };
-        var customer = new User { Username = "cust1", Email = "cust1@local", PasswordHash = "h", Role = "Customer" };
+        var admin = User.Create("admin1", "admin1@local", "h", role: "Admin");
+        var customer = User.Create("cust1", "cust1@local", "h", role: "Customer");
         await _db.Users.AddRangeAsync(admin, customer);
         await _db.SaveChangesAsync();
 

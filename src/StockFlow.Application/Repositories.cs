@@ -41,10 +41,14 @@ public interface IIdempotencyRepository
     Task AddAsync(IdempotencyRecord record, CancellationToken ct = default);
 }
 
+/// <summary>Database-side aggregated inventory metrics without loading full product entities into memory.</summary>
+public sealed record ProductInventoryMetrics(int ProductsCount, int LowStockCount, decimal TotalStockValue);
+
 public interface IProductRepository
 {
     Task<List<Product>> ListAsync(string? search, string? category, bool lowStockOnly, CancellationToken ct = default);
     Task<(List<Product> Items, int TotalCount)> ListPagedAsync(string? search, string? category, Guid? categoryId, bool lowStockOnly, int page, int pageSize, CancellationToken ct = default);
+    Task<ProductInventoryMetrics> GetInventoryMetricsAsync(CancellationToken ct = default);
     Task<Product?> GetByIdAsync(Guid id, CancellationToken ct = default);
     Task<Product?> GetByIdForUpdateAsync(Guid id, CancellationToken ct = default);
     Task<Product?> GetBySkuAsync(string sku, CancellationToken ct = default);

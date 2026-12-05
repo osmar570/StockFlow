@@ -8,13 +8,13 @@ public class DomainEventsAndEntitiesTests
     [Fact]
     public void Product_MarkCreated_RaisesProductCreated_AndLowStockOnlyWhenLow()
     {
-        var normal = new Product { Name = "Desk", Sku = "DK-1", Category = "Furniture", Price = 500m, StockQuantity = 10, MinimumStock = 2 };
+        var normal = Product.Create("Desk", "DK-1", "Furniture", 500m, 10, 2);
         normal.MarkCreated();
 
         Assert.Single(normal.DomainEvents);
         Assert.IsType<ProductCreatedEvent>(normal.DomainEvents.First());
 
-        var low = new Product { Name = "Cable", Sku = "CB-1", Category = "Accessories", Price = 20m, StockQuantity = 2, MinimumStock = 2 };
+        var low = Product.Create("Cable", "CB-1", "Accessories", 20m, 2, 2);
         low.MarkCreated();
 
         Assert.Equal(2, low.DomainEvents.Count);
@@ -26,7 +26,7 @@ public class DomainEventsAndEntitiesTests
     public void Product_UpdateDetails_TrimsFields_LinksCategory_AndEmitsEvents()
     {
         var categoryId = Guid.NewGuid();
-        var product = new Product { Name = "Old", Sku = "OLD-1", Category = "OldCat", Price = 10m, StockQuantity = 10, MinimumStock = 5 };
+        var product = Product.Create("Old", "OLD-1", "OldCat", 10m, 10, 5);
 
         product.UpdateDetails("  New Name  ", "  NEW-1 ", " Peripherals ", 45m, 3, 5, categoryId);
 
@@ -46,7 +46,7 @@ public class DomainEventsAndEntitiesTests
     public void Product_DeductAndRestoreStock_RaiseStockEventsWithOrderId()
     {
         var orderId = Guid.NewGuid();
-        var product = new Product { Name = "Mouse", Sku = "MS-1", Price = 50m, StockQuantity = 6, MinimumStock = 5 };
+        var product = Product.Create("Mouse", "MS-1", "Peripherals", 50m, 6, 5);
 
         product.DeductStock(2, orderId);
 
@@ -68,7 +68,7 @@ public class DomainEventsAndEntitiesTests
     [Fact]
     public void Product_RestoreStock_WhenQuantityNotPositive_Throws()
     {
-        var product = new Product { Name = "Mouse", Sku = "MS-1", StockQuantity = 5 };
+        var product = Product.Create("Mouse", "MS-1", "Peripherals", 50m, 5, 1);
         Assert.Throws<ArgumentException>(() => product.RestoreStock(0));
         Assert.Throws<ArgumentException>(() => product.RestoreStock(-3));
     }
@@ -130,7 +130,7 @@ public class DomainEventsAndEntitiesTests
     [Fact]
     public void UserAndRefreshToken_EnforceActiveExpiredAndRevokedStates()
     {
-        var user = new User { Username = "jdoe", Email = "jdoe@example.com", Role = "User" };
+        var user = User.Create("jdoe", "jdoe@example.com", "hash", role: "Customer");
         user.MarkRegistered();
         Assert.Contains(user.DomainEvents, e => e is UserRegisteredEvent { RoutingKey: "user.registered", Username: "jdoe" });
 

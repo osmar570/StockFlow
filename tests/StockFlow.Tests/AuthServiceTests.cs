@@ -55,7 +55,7 @@ public class AuthServiceTests : IDisposable
     [Fact]
     public void JwtTokenService_IncludesExpectedClaims_AndGeneratesUniqueRefreshTokens()
     {
-        var user = new User { Username = "maria", Email = "maria@stockflow.local", Role = "Admin" };
+        var user = User.Create("maria", "maria@stockflow.local", "hash", role: "Admin");
         var (jwt, expiresAt) = _tokenService.CreateAccessToken(user);
 
         Assert.True(expiresAt > DateTime.UtcNow.AddMinutes(50));
@@ -119,14 +119,7 @@ public class AuthServiceTests : IDisposable
     [Fact]
     public async Task RefreshAsync_RejectsExpiredUnknownOrInactiveUserToken()
     {
-        var user = new User
-        {
-            Username = "expireduser",
-            Email = "expired@example.com",
-            PasswordHash = _hasher.Hash("secret123"),
-            Role = "User",
-            IsActive = true
-        };
+        var user = User.Create("expireduser", "expired@example.com", _hasher.Hash("secret123"), role: "Customer", isActive: true);
         await _db.Users.AddAsync(user);
         await _db.RefreshTokens.AddAsync(new RefreshToken
         {
