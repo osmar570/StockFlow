@@ -54,8 +54,11 @@ public sealed class RabbitMqConnectionProvider : IBrokerHealthChecker, IDisposab
             _connection = factory.CreateConnection("stockflow-api");
             _topologyDeclared = false;
             EnsureTopology(_connection);
-            _logger.LogInformation("Connected to RabbitMQ at {Host}:{Port} (exchange: {Exchange})",
-                _settings.Host, _settings.Port, _settings.Exchange);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation("Connected to RabbitMQ at {Host}:{Port} (exchange: {Exchange})",
+                    _settings.Host, _settings.Port, _settings.Exchange);
+            }
             return _connection;
         }
     }
@@ -216,8 +219,11 @@ public sealed class RabbitMqEventBus : IEventBus
 
         channel.WaitForConfirmsOrDie(TimeSpan.FromSeconds(5));
 
-        _logger.LogInformation("Published event {EventType} ({EventId}) to exchange {Exchange} with routing key {RoutingKey}",
-            envelope.EventType, envelope.EventId, _provider.Settings.Exchange, envelope.RoutingKey);
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation("Published event {EventType} ({EventId}) to exchange {Exchange} with routing key {RoutingKey}",
+                envelope.EventType, envelope.EventId, _provider.Settings.Exchange, envelope.RoutingKey);
+        }
 
         return Task.CompletedTask;
     }

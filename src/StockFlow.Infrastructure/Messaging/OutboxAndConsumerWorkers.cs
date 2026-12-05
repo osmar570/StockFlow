@@ -166,8 +166,11 @@ public sealed class RabbitMqConsumerWorker : BackgroundService
         StartConsumer(connection, RabbitMqQueues.Dashboard, async (processor, envelope, ct) =>
             await processor.HandleDashboardProjectionAsync(envelope, ct), stoppingToken);
 
-        _logger.LogInformation("RabbitMQ consumers active on queues: {Queues}",
-            string.Join(", ", RabbitMqQueues.Audit, RabbitMqQueues.Alerts, RabbitMqQueues.Orders, RabbitMqQueues.Dashboard));
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation("RabbitMQ consumers active on queues: {Queues}",
+                string.Join(", ", RabbitMqQueues.Audit, RabbitMqQueues.Alerts, RabbitMqQueues.Orders, RabbitMqQueues.Dashboard));
+        }
 
         try
         {

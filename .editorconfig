@@ -57,6 +57,7 @@ dotnet_diagnostic.CA1852.severity = none
 dotnet_diagnostic.CA1861.severity = none
 # EF Core LINQ-to-SQL translates ToLower() to SQL LOWER(), whereas StringComparison overloads cannot be translated
 dotnet_diagnostic.CA1862.severity = none
+dotnet_diagnostic.CA1873.severity = none
 dotnet_diagnostic.CA2007.severity = none
 dotnet_diagnostic.CA2227.severity = none
 dotnet_diagnostic.CA5394.severity = none

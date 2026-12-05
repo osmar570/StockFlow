@@ -28,7 +28,7 @@ public sealed class ReservationExpirationWorker : BackgroundService
                 using var scope = _scopeFactory.CreateScope();
                 var checkout = scope.ServiceProvider.GetRequiredService<CheckoutService>();
                 var expiredCount = await checkout.ExpireOverdueReservationsAsync(DateTime.UtcNow, stoppingToken);
-                if (expiredCount > 0)
+                if (expiredCount > 0 && _logger.IsEnabled(LogLevel.Information))
                 {
                     _logger.LogInformation("Released stock reservations for {Count} expired checkout order(s).", expiredCount);
                 }
