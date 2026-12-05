@@ -166,10 +166,12 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
-var storageProvider = app.Configuration.GetSection("Storage")["Provider"] ?? "Local";
-if (!string.Equals(storageProvider, "S3", StringComparison.OrdinalIgnoreCase))
+var storageSettings = app.Configuration.GetSection("Storage").Get<StorageSettings>() ?? new StorageSettings();
+if (!string.Equals(storageSettings.Provider, "S3", StringComparison.OrdinalIgnoreCase))
 {
-    var uploadsPath = Path.Combine(app.Environment.ContentRootPath, "uploads");
+    var uploadsPath = Path.IsPathRooted(storageSettings.LocalRootPath)
+        ? storageSettings.LocalRootPath
+        : Path.Combine(app.Environment.ContentRootPath, string.IsNullOrWhiteSpace(storageSettings.LocalRootPath) ? "uploads" : storageSettings.LocalRootPath);
     Directory.CreateDirectory(uploadsPath);
     app.UseStaticFiles(new StaticFileOptions
     {
@@ -211,3 +213,6 @@ using (var scope = app.Services.CreateScope())
 }
 
 app.Run();
+
+/// <summary>Exposed for WebApplicationFactory&lt;Program&gt; integration tests.</summary>
+public partial class Program;

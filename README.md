@@ -314,10 +314,11 @@ npm run dev
 ## Tests & Linters / Testes e Linters
 
 ```bash
-# Backend linter (Roslyn analyzers + dotnet format) & unit tests
+# Backend linter (Roslyn analyzers + dotnet format), unit tests & Testcontainers integration tests
 dotnet format StockFlow.sln --verify-no-changes --severity warn
 dotnet build StockFlow.sln -c Release -warnaserror
-dotnet test StockFlow.sln -c Release --no-build
+dotnet test tests/StockFlow.Tests/StockFlow.Tests.csproj -c Release --no-build
+dotnet test tests/StockFlow.IntegrationTests/StockFlow.IntegrationTests.csproj -c Release --no-build
 
 # Frontend linter (oxlint --deny-warnings) & TypeScript typecheck
 cd frontend
@@ -328,7 +329,11 @@ npm run typecheck
 - **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=8.0-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
 - **Frontend Linter:** Configured via `frontend/.oxlintrc.json` (157 rules across `react`, `typescript`, `oxc`, `import` including React 19 `rules-of-hooks` & `set-state-in-effect`) and enforced in CI (`npm run lint` with `--deny-warnings` + `npm run typecheck`).
 
-**86 xUnit tests** across 11 suites (**0 warnings, 0 errors**):
+**94 xUnit tests** (**86 unit tests** across 11 suites + **8 Testcontainers integration & concurrency tests** across 3 suites; **0 warnings, 0 errors**):
+- **`StockFlow.IntegrationTests` (8 — real PostgreSQL 16 + RabbitMQ 3.13 via Testcontainers & `WebApplicationFactory<Program>`):**
+  - **`PostgresAndRabbitMqIntegrationTests` (3):** EF Core versioned migrations on real PostgreSQL 16, UNIQUE (`23505`) & FK `Restrict` (`23503`) constraints, `order_number_seq` monotonicity, live `pg_stat_activity` / `max_connections` & RabbitMQ queue diagnostics, real AMQP publish/consume into `EventLogs`, and real `BasicNack` → `stockflow.dlq` routing.
+  - **`HttpPipelineIntegrationTests` (3):** end-to-end HTTP pipeline JWT auth & `[Authorize(Roles = "Admin")]` (`401`/`403`/`200`), multipart image upload magic-bytes validation & static serving, and full checkout lifecycle with `Idempotency-Key` replay (`X-Idempotent-Replayed: true`), `409 Conflict` detection, and payment confirmation.
+  - **`ConcurrencyStressIntegrationTests` (2):** 12 parallel checkouts competing for the last single unit in stock (exact 1 × `201` + 11 × `409`, zero oversell) and 15 parallel checkouts competing for 5 units (exact 5 × `201` with unique `order_number_seq` order numbers + 10 × `409`).
 - **`ArchitectureAndScaleTests` (6):** reflection-verified DDD encapsulation (`private set;` on `Product.StockQuantity`/`ReservedQuantity`, `Order.Status`, `User.Role` + invariant factories), `DashboardService` reading directly from `DashboardSnapshot` read model (and SQL aggregates on date filters), `ProductRepository.GetInventoryMetricsAsync`, `RabbitMqRetryPolicy` exponential backoff & header preservation, companion retry queue naming, and resilient cross-process `OutboxSignal` wakeups.
 - **`SecurityHardeningTests` (7):** fail-fast `JwtSecretValidator` (empty, short < 32 bytes, dev placeholder rejected outside `Development`), removal of hardcoded `JwtTokenService` fallback, refresh token reuse detection revoking the full token family without affecting other user sessions, `ImageUploadValidator` binary magic-bytes validation & extension mismatch rejection, `S3ImageStorageService` public URL builder, and idempotent per-user SignalR order lifecycle notifications.
 - **`ConcurrencyAndIdempotencyTests` (5):** `Product.ConcurrencyStamp` token refresh on every mutation, optimistic `ConcurrencyConflictException` on stale stamp, `IdempotencyService` checkout replay without double stock hold, `409 Conflict` on key reuse with different payload, and per-user/endpoint isolation.
@@ -376,9 +381,9 @@ npm run typecheck
 - [x] **Stricter DDD encapsulation:** Changed `Product.StockQuantity`, `Product.ReservedQuantity`, `Order.Status`, and `User.Role` to `private set;` and added invariant-enforcing domain factories (`Product.Create`, `User.Create`) so all state transitions go strictly through domain methods.
 
 ### 4. Integration & Concurrency Testing / Testes de Integração e Concorrência
-- [ ] **Testcontainers (PostgreSQL + RabbitMQ):** Add real integration tests running against ephemeral PostgreSQL 16 and RabbitMQ 3.13 containers to validate EF Core migrations, unique/FK constraints, `pg_stat_activity` SQL queries, and real AMQP publish/consume/DLQ flows.
-- [ ] **HTTP pipeline tests (`WebApplicationFactory<Program>`):** Test JWT authentication, `[Authorize(Roles = "Admin")]` (`401`/`403`), multipart image upload, and checkout endpoints end-to-end.
-- [ ] **Concurrency stress tests:** Verify that parallel checkouts competing for the last unit in stock never oversell.
+- [x] **Testcontainers (PostgreSQL + RabbitMQ):** Added `tests/StockFlow.IntegrationTests` with a shared `IntegrationTestFixture` running ephemeral `postgres:16-alpine` and `rabbitmq:3.13-management-alpine` containers (`PostgresAndRabbitMqIntegrationTests`), validating all 4 EF Core migrations, UNIQUE/FK constraints, `order_number_seq`, `pg_stat_activity` queries, real AMQP publish/consume, and `stockflow.dlq` dead-letter routing (wired into GitHub Actions CI).
+- [x] **HTTP pipeline tests (`WebApplicationFactory<Program>`):** Added `HttpPipelineIntegrationTests` verifying JWT authentication, `[Authorize(Roles = "Admin")]` (`401`/`403`/`200`), multipart image upload magic-bytes enforcement, and end-to-end checkout + `Idempotency-Key` replay/conflict handling.
+- [x] **Concurrency stress tests:** Added `ConcurrencyStressIntegrationTests` firing 12 parallel checkouts against the last unit in stock and 15 parallel checkouts against 5 units in real PostgreSQL (`FOR UPDATE`), asserting zero overselling and unique sequential order numbers.
 
 ### 5. Observability & Operational Excellence / Observabilidade e Qualidade Operacional
 - [ ] **Distributed tracing & `CorrelationId` (OpenTelemetry + Serilog):** Propagate `TraceId`/`traceparent` and `CorrelationId` from HTTP requests → `OutboxMessages` → RabbitMQ AMQP headers → consumers → structured JSON logs.
