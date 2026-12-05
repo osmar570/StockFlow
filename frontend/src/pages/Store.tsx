@@ -110,6 +110,7 @@ export default function StorePage({
   const [cardLast4, setCardLast4] = useState('4242');
   const [payerDoc, setPayerDoc] = useState('');
   const [busyCheckout, setBusyCheckout] = useState(false);
+  const [checkoutKey, setCheckoutKey] = useState(() => crypto.randomUUID());
 
   // Customer's own orders
   const [myOrders, setMyOrders] = useState<PagedResult<Order>>({
@@ -208,7 +209,9 @@ export default function StorePage({
       const res = await api.initiateCheckout(
         paymentMethod,
         cart.map((c) => ({ productId: c.product.id, quantity: c.quantity })),
+        checkoutKey,
       );
+      setCheckoutKey(crypto.randomUUID());
       setActiveCheckout(res);
       onClearCart();
       setCacheStats(getProductCacheStats());
@@ -227,11 +230,15 @@ export default function StorePage({
     setError(null);
     setNotice(null);
     try {
-      const paid = await api.confirmPayment(orderId, {
-        cardHolderName: cardHolder || undefined,
-        cardLast4: cardLast4 || undefined,
-        payerDocument: payerDoc || undefined,
-      });
+      const paid = await api.confirmPayment(
+        orderId,
+        {
+          cardHolderName: cardHolder || undefined,
+          cardLast4: cardLast4 || undefined,
+          payerDocument: payerDoc || undefined,
+        },
+        `confirm-${orderId}`,
+      );
       setActiveCheckout(null);
       setNotice(
         `Payment confirmed for ${paid.orderNumber}! Stock deducted and all purchase events dispatched to RabbitMQ.`,

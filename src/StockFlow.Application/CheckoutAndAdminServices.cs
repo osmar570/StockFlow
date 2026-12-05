@@ -69,48 +69,52 @@ public class CheckoutService
         if (!Enum.TryParse<PaymentMethod>(request.PaymentMethod, ignoreCase: true, out var paymentMethod))
             throw new ArgumentException($"Invalid payment method '{request.PaymentMethod}'. Allowed: Boleto, BankDeposit, Pix, CreditCard.");
 
-        // Consolidate duplicate product lines from the cart
+        // Consolidate duplicate product lines and sort by ProductId to avoid lock-order deadlocks
         var grouped = request.Items
             .GroupBy(i => i.ProductId)
             .Select(g => new { ProductId = g.Key, Quantity = g.Sum(x => x.Quantity) })
+            .OrderBy(g => g.ProductId)
             .ToList();
 
         var timeoutMinutes = await GetReservationTimeoutMinutesAsync(ct);
-        var expiresAt = DateTime.UtcNow.AddMinutes(timeoutMinutes);
 
-        var order = new Order
+        return await _uow.ExecuteInTransactionAsync(async token =>
         {
-            OrderNumber = $"SF-{await _orders.NextOrderNumberAsync(ct):D4}"
-        };
-
-        foreach (var line in grouped)
-        {
-            if (line.Quantity <= 0)
-                throw new ArgumentException("Item quantity must be greater than zero.");
-
-            var product = await _products.GetByIdAsync(line.ProductId, ct)
-                ?? throw new KeyNotFoundException($"Product {line.ProductId} not found.");
-
-            product.ReserveStock(line.Quantity, order.Id, expiresAt);
-            await _products.UpdateAsync(product, ct);
-
-            order.Items.Add(new OrderItem
+            var expiresAt = DateTime.UtcNow.AddMinutes(timeoutMinutes);
+            var order = new Order
             {
-                OrderId = order.Id,
-                ProductId = product.Id,
-                ProductName = product.Name,
-                UnitPrice = product.Price,
-                Quantity = line.Quantity
-            });
-        }
+                OrderNumber = $"SF-{await _orders.NextOrderNumberAsync(token):D4}"
+            };
 
-        var instructions = BuildPaymentInstructions(order.OrderNumber, order.TotalAmount, paymentMethod, expiresAt);
-        order.InitiateCheckout(userId, paymentMethod, expiresAt, instructions.Reference);
+            foreach (var line in grouped)
+            {
+                if (line.Quantity <= 0)
+                    throw new ArgumentException("Item quantity must be greater than zero.");
 
-        await _orders.AddAsync(order, ct);
-        await _uow.SaveChangesAsync(ct);
+                var product = await _products.GetByIdForUpdateAsync(line.ProductId, token)
+                    ?? throw new KeyNotFoundException($"Product {line.ProductId} not found.");
 
-        return new CheckoutResponseDto(OrderDto.From(order), instructions);
+                product.ReserveStock(line.Quantity, order.Id, expiresAt);
+                await _products.UpdateAsync(product, token);
+
+                order.Items.Add(new OrderItem
+                {
+                    OrderId = order.Id,
+                    ProductId = product.Id,
+                    ProductName = product.Name,
+                    UnitPrice = product.Price,
+                    Quantity = line.Quantity
+                });
+            }
+
+            var instructions = BuildPaymentInstructions(order.OrderNumber, order.TotalAmount, paymentMethod, expiresAt);
+            order.InitiateCheckout(userId, paymentMethod, expiresAt, instructions.Reference);
+
+            await _orders.AddAsync(order, token);
+            await _uow.SaveChangesAsync(token);
+
+            return new CheckoutResponseDto(OrderDto.From(order), instructions);
+        }, ct);
     }
 
     /// <summary>Confirms payment in the placeholder gateway: permanently deducts reserved stock and fires all completion events.</summary>
@@ -121,36 +125,39 @@ public class CheckoutService
         ConfirmPaymentRequest? request = null,
         CancellationToken ct = default)
     {
-        var order = await _orders.GetByIdAsync(orderId, ct)
-            ?? throw new KeyNotFoundException($"Order {orderId} not found.");
-
-        if (!isAdmin && order.UserId != actorUserId)
-            throw new UnauthorizedAccessException("You do not have permission to confirm payment for this order.");
-
-        if (order.Status != OrderStatus.AwaitingPayment)
-            throw new InvalidOperationException($"Order {order.OrderNumber} is not awaiting payment (status: {order.Status}).");
-
-        if (order.IsPaymentExpired)
+        return await _uow.ExecuteInTransactionAsync(async token =>
         {
-            await ReleaseOrderReservationAsync(order, "PaymentTimeoutExpired", ct);
-            order.ExpirePayment();
-            await _orders.UpdateAsync(order, ct);
-            await _uow.SaveChangesAsync(ct);
-            throw new InvalidOperationException($"Payment window for order {order.OrderNumber} has expired and stock was released.");
-        }
+            var order = await _orders.GetByIdForUpdateAsync(orderId, token)
+                ?? throw new KeyNotFoundException($"Order {orderId} not found.");
 
-        foreach (var item in order.Items)
-        {
-            var product = await _products.GetByIdAsync(item.ProductId, ct)
-                ?? throw new KeyNotFoundException($"Product {item.ProductId} not found.");
-            product.ConfirmReservedStock(item.Quantity, order.Id);
-            await _products.UpdateAsync(product, ct);
-        }
+            if (!isAdmin && order.UserId != actorUserId)
+                throw new UnauthorizedAccessException("You do not have permission to confirm payment for this order.");
 
-        order.ConfirmPayment();
-        await _orders.UpdateAsync(order, ct);
-        await _uow.SaveChangesAsync(ct);
-        return OrderDto.From(order);
+            if (order.Status != OrderStatus.AwaitingPayment)
+                throw new InvalidOperationException($"Order {order.OrderNumber} is not awaiting payment (status: {order.Status}).");
+
+            if (order.IsPaymentExpired)
+            {
+                await ReleaseOrderReservationAsync(order, "PaymentTimeoutExpired", token);
+                order.ExpirePayment();
+                await _orders.UpdateAsync(order, token);
+                await _uow.SaveChangesAsync(token);
+                throw new InvalidOperationException($"Payment window for order {order.OrderNumber} has expired and stock was released.");
+            }
+
+            foreach (var item in order.Items.OrderBy(i => i.ProductId))
+            {
+                var product = await _products.GetByIdForUpdateAsync(item.ProductId, token)
+                    ?? throw new KeyNotFoundException($"Product {item.ProductId} not found.");
+                product.ConfirmReservedStock(item.Quantity, order.Id);
+                await _products.UpdateAsync(product, token);
+            }
+
+            order.ConfirmPayment();
+            await _orders.UpdateAsync(order, token);
+            await _uow.SaveChangesAsync(token);
+            return OrderDto.From(order);
+        }, ct);
     }
 
     /// <summary>Cancels a pending checkout and releases all reserved stock immediately.</summary>
@@ -160,53 +167,60 @@ public class CheckoutService
         bool isAdmin,
         CancellationToken ct = default)
     {
-        var order = await _orders.GetByIdAsync(orderId, ct)
-            ?? throw new KeyNotFoundException($"Order {orderId} not found.");
-
-        if (!isAdmin && order.UserId != actorUserId)
-            throw new UnauthorizedAccessException("You do not have permission to cancel this order.");
-
-        var wasAwaitingPayment = order.Status == OrderStatus.AwaitingPayment;
-        order.Cancel();
-
-        if (wasAwaitingPayment)
+        return await _uow.ExecuteInTransactionAsync(async token =>
         {
-            await ReleaseOrderReservationAsync(order, "CancelledByCustomer", ct);
-        }
-        else
-        {
-            foreach (var item in order.Items)
+            var order = await _orders.GetByIdForUpdateAsync(orderId, token)
+                ?? throw new KeyNotFoundException($"Order {orderId} not found.");
+
+            if (!isAdmin && order.UserId != actorUserId)
+                throw new UnauthorizedAccessException("You do not have permission to cancel this order.");
+
+            var wasAwaitingPayment = order.Status == OrderStatus.AwaitingPayment;
+            order.Cancel();
+
+            if (wasAwaitingPayment)
             {
-                var product = await _products.GetByIdAsync(item.ProductId, ct);
-                if (product is not null)
+                await ReleaseOrderReservationAsync(order, "CancelledByCustomer", token);
+            }
+            else
+            {
+                foreach (var item in order.Items.OrderBy(i => i.ProductId))
                 {
-                    product.RestoreStock(item.Quantity, order.Id);
-                    await _products.UpdateAsync(product, ct);
+                    var product = await _products.GetByIdForUpdateAsync(item.ProductId, token);
+                    if (product is not null)
+                    {
+                        product.RestoreStock(item.Quantity, order.Id);
+                        await _products.UpdateAsync(product, token);
+                    }
                 }
             }
-        }
 
-        await _orders.UpdateAsync(order, ct);
-        await _uow.SaveChangesAsync(ct);
-        return OrderDto.From(order);
+            await _orders.UpdateAsync(order, token);
+            await _uow.SaveChangesAsync(token);
+            return OrderDto.From(order);
+        }, ct);
     }
 
-    /// <summary>Finds all expired checkout holds, releases their reserved stock, and emits expiration events.</summary>
+    /// <summary>Finds all expired checkout holds using FOR UPDATE SKIP LOCKED, releases their reserved stock, and emits expiration events.</summary>
     public async Task<int> ExpireOverdueReservationsAsync(DateTime? utcNow = null, CancellationToken ct = default)
     {
         var now = utcNow ?? DateTime.UtcNow;
-        var expiredOrders = await _orders.ListExpiredAwaitingPaymentAsync(now, ct);
-        if (expiredOrders.Count == 0) return 0;
 
-        foreach (var order in expiredOrders)
+        return await _uow.ExecuteInTransactionAsync(async token =>
         {
-            await ReleaseOrderReservationAsync(order, "PaymentTimeoutExpired", ct);
-            order.ExpirePayment();
-            await _orders.UpdateAsync(order, ct);
-        }
+            var expiredOrders = await _orders.ListExpiredAwaitingPaymentForUpdateAsync(now, batchSize: 50, token);
+            if (expiredOrders.Count == 0) return 0;
 
-        await _uow.SaveChangesAsync(ct);
-        return expiredOrders.Count;
+            foreach (var order in expiredOrders)
+            {
+                await ReleaseOrderReservationAsync(order, "PaymentTimeoutExpired", token);
+                order.ExpirePayment();
+                await _orders.UpdateAsync(order, token);
+            }
+
+            await _uow.SaveChangesAsync(token);
+            return expiredOrders.Count;
+        }, ct);
     }
 
     public async Task<PagedResult<OrderDto>> ListMyOrdersAsync(
@@ -223,9 +237,9 @@ public class CheckoutService
 
     private async Task ReleaseOrderReservationAsync(Order order, string reason, CancellationToken ct)
     {
-        foreach (var item in order.Items)
+        foreach (var item in order.Items.OrderBy(i => i.ProductId))
         {
-            var product = await _products.GetByIdAsync(item.ProductId, ct);
+            var product = await _products.GetByIdForUpdateAsync(item.ProductId, ct);
             if (product is not null)
             {
                 product.ReleaseReservedStock(item.Quantity, order.Id, reason);

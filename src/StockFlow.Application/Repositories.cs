@@ -34,11 +34,18 @@ public interface ISystemSettingRepository
     Task SetValueAsync(string key, string value, CancellationToken ct = default);
 }
 
+public interface IIdempotencyRepository
+{
+    Task<IdempotencyRecord?> GetAsync(string key, Guid userId, string endpoint, CancellationToken ct = default);
+    Task AddAsync(IdempotencyRecord record, CancellationToken ct = default);
+}
+
 public interface IProductRepository
 {
     Task<List<Product>> ListAsync(string? search, string? category, bool lowStockOnly, CancellationToken ct = default);
     Task<(List<Product> Items, int TotalCount)> ListPagedAsync(string? search, string? category, Guid? categoryId, bool lowStockOnly, int page, int pageSize, CancellationToken ct = default);
     Task<Product?> GetByIdAsync(Guid id, CancellationToken ct = default);
+    Task<Product?> GetByIdForUpdateAsync(Guid id, CancellationToken ct = default);
     Task<Product?> GetBySkuAsync(string sku, CancellationToken ct = default);
     Task AddAsync(Product product, CancellationToken ct = default);
     Task UpdateAsync(Product product, CancellationToken ct = default);
@@ -52,7 +59,9 @@ public interface IOrderRepository
     Task<(List<Order> Items, int TotalCount)> ListPagedAsync(OrderStatus? status, DateTime? from, DateTime? to, int page, int pageSize, CancellationToken ct = default);
     Task<(List<Order> Items, int TotalCount)> ListByUserPagedAsync(Guid userId, int page, int pageSize, CancellationToken ct = default);
     Task<List<Order>> ListExpiredAwaitingPaymentAsync(DateTime utcNow, CancellationToken ct = default);
+    Task<List<Order>> ListExpiredAwaitingPaymentForUpdateAsync(DateTime utcNow, int batchSize = 50, CancellationToken ct = default);
     Task<Order?> GetByIdAsync(Guid id, CancellationToken ct = default);
+    Task<Order?> GetByIdForUpdateAsync(Guid id, CancellationToken ct = default);
     Task<int> NextOrderNumberAsync(CancellationToken ct = default);
     Task AddAsync(Order order, CancellationToken ct = default);
     Task UpdateAsync(Order order, CancellationToken ct = default);
@@ -86,4 +95,5 @@ public interface IDashboardSnapshotRepository
 public interface IUnitOfWork
 {
     Task SaveChangesAsync(CancellationToken ct = default);
+    Task<T> ExecuteInTransactionAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct = default);
 }

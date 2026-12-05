@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using StockFlow.Application;
+using StockFlow.Domain.Entities;
 
 namespace StockFlow.Api.Controllers;
 
@@ -203,6 +204,7 @@ public class ProductsController : ControllerBase
     public async Task<ActionResult<ProductDto>> Update(Guid id, [FromBody] UpdateProductRequest request, CancellationToken ct = default)
     {
         try { return Ok(await _service.UpdateAsync(id, request, ct)); }
+        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }

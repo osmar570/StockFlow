@@ -123,7 +123,8 @@ async function tryRefreshSession(): Promise<boolean> {
 }
 
 async function request<T>(path: string, options: RequestInit = {}, allowRefresh = true): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const extraHeaders = (options.headers as Record<string, string> | undefined) ?? {};
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', ...extraHeaders };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
   const response = await fetch(`${API_URL}${path}`, { ...options, headers });
@@ -285,9 +286,14 @@ export const api = {
 
   getCheckoutConfig: () => request<CheckoutSettings>('/api/checkout/config'),
 
-  initiateCheckout: async (paymentMethod: PaymentMethodType, items: CreateOrder) => {
+  initiateCheckout: async (
+    paymentMethod: PaymentMethodType,
+    items: CreateOrder,
+    idempotencyKey?: string,
+  ) => {
     const res = await request<CheckoutResponse>('/api/checkout/initiate', {
       method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify({ paymentMethod, items }),
     });
     invalidateProductCache();
@@ -297,9 +303,11 @@ export const api = {
   confirmPayment: async (
     orderId: string,
     payload: { cardHolderName?: string; cardLast4?: string; payerDocument?: string } = {},
+    idempotencyKey?: string,
   ) => {
     const res = await request<Order>(`/api/checkout/${orderId}/confirm-payment`, {
       method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify(payload),
     });
     invalidateProductCache();

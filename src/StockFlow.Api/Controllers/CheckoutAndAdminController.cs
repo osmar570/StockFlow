@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using StockFlow.Application;
+using StockFlow.Domain.Entities;
 
 namespace StockFlow.Api.Controllers;
 
@@ -11,7 +12,13 @@ namespace StockFlow.Api.Controllers;
 public class CheckoutController : ControllerBase
 {
     private readonly CheckoutService _checkout;
-    public CheckoutController(CheckoutService checkout) => _checkout = checkout;
+    private readonly IdempotencyService _idempotency;
+
+    public CheckoutController(CheckoutService checkout, IdempotencyService idempotency)
+    {
+        _checkout = checkout;
+        _idempotency = idempotency;
+    }
 
     private Guid GetUserId()
     {
@@ -28,36 +35,65 @@ public class CheckoutController : ControllerBase
     public async Task<ActionResult<CheckoutSettingsDto>> GetConfig(CancellationToken ct = default)
         => Ok(await _checkout.GetSettingsAsync(ct));
 
-    /// <summary>Starts checkout and holds stock for the configured payment window (default 60 minutes).</summary>
+    /// <summary>Starts checkout and holds stock for the configured payment window (supports Idempotency-Key header).</summary>
     [HttpPost("initiate")]
     public async Task<ActionResult<CheckoutResponseDto>> Initiate(
         [FromBody] InitiateCheckoutRequest request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey = null,
         CancellationToken ct = default)
     {
         try
         {
-            var result = await _checkout.InitiateCheckoutAsync(GetUserId(), request, ct);
-            return CreatedAtAction(nameof(MyOrders), result);
+            var userId = GetUserId();
+            var exec = await _idempotency.ExecuteAsync(
+                idempotencyKey,
+                userId,
+                "POST:/api/checkout/initiate",
+                request,
+                async token => (StatusCodes.Status201Created, await _checkout.InitiateCheckoutAsync(userId, request, token)),
+                ct);
+
+            if (exec.Replayed)
+                Response.Headers["X-Idempotent-Replayed"] = "true";
+
+            return StatusCode(exec.StatusCode, exec.Data);
         }
+        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
-    /// <summary>Placeholder payment gateway confirmation: deducts reserved stock and fires all purchase events.</summary>
+    /// <summary>Placeholder payment gateway confirmation: deducts reserved stock and fires all purchase events (supports Idempotency-Key header).</summary>
     [HttpPost("{orderId:guid}/confirm-payment")]
     public async Task<ActionResult<OrderDto>> ConfirmPayment(
         Guid orderId,
         [FromBody] ConfirmPaymentRequest? request,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey = null,
         CancellationToken ct = default)
     {
         try
         {
-            return Ok(await _checkout.ConfirmPaymentAsync(orderId, GetUserId(), IsAdmin(), request, ct));
+            var userId = GetUserId();
+            var isAdmin = IsAdmin();
+            var exec = await _idempotency.ExecuteAsync(
+                idempotencyKey,
+                userId,
+                $"POST:/api/checkout/{orderId}/confirm-payment",
+                request,
+                async token => (StatusCodes.Status200OK, await _checkout.ConfirmPaymentAsync(orderId, userId, isAdmin, request, token)),
+                ct);
+
+            if (exec.Replayed)
+                Response.Headers["X-Idempotent-Replayed"] = "true";
+
+            return StatusCode(exec.StatusCode, exec.Data);
         }
         catch (UnauthorizedAccessException) { return Forbid(); }
+        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
     /// <summary>Cancels a checkout awaiting payment and releases the held stock immediately.</summary>
@@ -69,6 +105,7 @@ public class CheckoutController : ControllerBase
             return Ok(await _checkout.CancelCheckoutAsync(orderId, GetUserId(), IsAdmin(), ct));
         }
         catch (UnauthorizedAccessException) { return Forbid(); }
+        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }

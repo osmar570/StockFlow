@@ -33,6 +33,7 @@ public static class DependencyInjection
         services.AddScoped<ICategoryRepository, CategoryRepository>();
         services.AddScoped<IUserRepository, UserRepository>();
         services.AddScoped<ISystemSettingRepository, SystemSettingRepository>();
+        services.AddScoped<IIdempotencyRepository, IdempotencyRepository>();
         services.AddScoped<IProductRepository, ProductRepository>();
         services.AddScoped<IOrderRepository, OrderRepository>();
         services.AddScoped<IEventLogRepository, EventLogRepository>();
@@ -46,6 +47,7 @@ public static class DependencyInjection
         services.AddScoped<EventProcessingService>();
         services.AddScoped<IHealthDiagnosticsService, HealthDiagnosticsService>();
         services.AddScoped<CheckoutService>();
+        services.AddScoped<IdempotencyService>();
         services.AddScoped<UserManagementService>();
 
         // Default no-op real-time notifier (overridden by SignalR in StockFlow.Api)

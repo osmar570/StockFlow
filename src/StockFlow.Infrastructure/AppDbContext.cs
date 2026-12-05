@@ -18,6 +18,7 @@ public class AppDbContext : DbContext
     public DbSet<User> Users => Set<User>();
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
     public DbSet<SystemSetting> SystemSettings => Set<SystemSetting>();
+    public DbSet<IdempotencyRecord> IdempotencyRecords => Set<IdempotencyRecord>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
     public DbSet<EventLog> EventLogs => Set<EventLog>();
     public DbSet<StockAlert> StockAlerts => Set<StockAlert>();
@@ -53,6 +54,10 @@ public class AppDbContext : DbContext
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.HasSequence<int>("order_number_seq")
+            .StartsAt(1)
+            .IncrementsBy(1);
+
         modelBuilder.Entity<Category>(e =>
         {
             e.HasKey(c => c.Id);
@@ -71,6 +76,7 @@ public class AppDbContext : DbContext
             e.Property(p => p.Category).HasMaxLength(100);
             e.Property(p => p.ImageUrl).HasMaxLength(500);
             e.Property(p => p.Price).HasPrecision(18, 2);
+            e.Property(p => p.ConcurrencyStamp).IsConcurrencyToken();
             e.HasOne(p => p.CategoryEntity)
                 .WithMany(c => c.Products)
                 .HasForeignKey(p => p.CategoryId)
@@ -174,6 +180,17 @@ public class AppDbContext : DbContext
             e.HasKey(s => s.Key);
             e.Property(s => s.Key).HasMaxLength(100).IsRequired();
             e.Property(s => s.Value).HasMaxLength(200).IsRequired();
+        });
+
+        modelBuilder.Entity<IdempotencyRecord>(e =>
+        {
+            e.HasKey(r => r.Id);
+            e.HasIndex(r => new { r.Key, r.UserId, r.Endpoint }).IsUnique();
+            e.HasIndex(r => r.ExpiresAt);
+            e.Property(r => r.Key).HasMaxLength(120).IsRequired();
+            e.Property(r => r.Endpoint).HasMaxLength(100).IsRequired();
+            e.Property(r => r.RequestHash).HasMaxLength(64).IsRequired();
+            e.Property(r => r.ResponseBody).IsRequired();
         });
     }
 }

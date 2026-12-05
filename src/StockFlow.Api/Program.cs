@@ -85,7 +85,8 @@ builder.Services.AddCors(o => o.AddPolicy("Frontend", p => p
     .WithOrigins(allowedOrigins)
     .AllowAnyHeader()
     .AllowAnyMethod()
-    .AllowCredentials()));
+    .AllowCredentials()
+    .WithExposedHeaders("X-Idempotent-Replayed")));
 
 var app = builder.Build();
 

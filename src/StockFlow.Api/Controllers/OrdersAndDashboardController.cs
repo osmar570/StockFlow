@@ -44,6 +44,7 @@ public class OrdersController : ControllerBase
             var created = await _service.CreateAsync(request, ct);
             return CreatedAtAction(nameof(Get), new { id = created.Id }, created);
         }
+        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
@@ -53,6 +54,7 @@ public class OrdersController : ControllerBase
     public async Task<ActionResult<OrderDto>> Cancel(Guid id, CancellationToken ct = default)
     {
         try { return Ok(await _service.CancelAsync(id, ct)); }
+        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
         catch (KeyNotFoundException) { return NotFound(); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }

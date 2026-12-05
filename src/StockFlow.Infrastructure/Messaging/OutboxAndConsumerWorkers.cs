@@ -67,16 +67,50 @@ public sealed class OutboxPublisherWorker : BackgroundService
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-        var pending = await db.OutboxMessages
+        if (db.Database.IsRelational())
+        {
+            // Multi-replica safe: lock only unlocked rows so parallel instances never double-publish
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var pending = await db.OutboxMessages
+                .FromSqlInterpolated($"""
+                    SELECT * FROM "OutboxMessages"
+                    WHERE "ProcessedAt" IS NULL AND "RetryCount" < {MaxRetries}
+                    ORDER BY "OccurredAt"
+                    LIMIT 50
+                    FOR UPDATE SKIP LOCKED
+                    """)
+                .ToListAsync(ct);
+
+            if (pending.Count == 0)
+            {
+                await tx.CommitAsync(ct);
+                return;
+            }
+
+            await PublishPendingBatchAsync(scope.ServiceProvider, db, pending, ct);
+            await tx.CommitAsync(ct);
+            return;
+        }
+
+        var inMemoryPending = await db.OutboxMessages
             .Where(m => m.ProcessedAt == null && m.RetryCount < MaxRetries)
             .OrderBy(m => m.OccurredAt)
             .Take(50)
             .ToListAsync(ct);
 
-        if (pending.Count == 0) return;
+        if (inMemoryPending.Count == 0) return;
 
-        var bus = scope.ServiceProvider.GetRequiredService<IEventBus>();
-        var processor = scope.ServiceProvider.GetRequiredService<EventProcessingService>();
+        await PublishPendingBatchAsync(scope.ServiceProvider, db, inMemoryPending, ct);
+    }
+
+    private async Task PublishPendingBatchAsync(
+        IServiceProvider services,
+        AppDbContext db,
+        List<OutboxMessage> pending,
+        CancellationToken ct)
+    {
+        var bus = services.GetRequiredService<IEventBus>();
+        var processor = services.GetRequiredService<EventProcessingService>();
 
         foreach (var msg in pending)
         {

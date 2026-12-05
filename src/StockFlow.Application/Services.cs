@@ -259,63 +259,71 @@ public class OrderService
         return OrderDto.From(order);
     }
 
-    /// <summary>Creates an order, deducts stock and emits OrderCreated + StockDeducted (+ LowStockAlert) events.</summary>
+    /// <summary>Creates an order, deducts stock under ordered row locks, and emits OrderCreated + StockDeducted (+ LowStockAlert) events.</summary>
     public async Task<OrderDto> CreateAsync(CreateOrderRequest request, CancellationToken ct = default)
     {
         if (request.Items is null || request.Items.Count == 0)
             throw new ArgumentException("An order needs at least one item.");
 
-        var order = new Order
+        var orderedItems = request.Items.OrderBy(i => i.ProductId).ToList();
+
+        return await _uow.ExecuteInTransactionAsync(async token =>
         {
-            OrderNumber = $"SF-{await _orders.NextOrderNumberAsync(ct):D4}"
-        };
-
-        foreach (var item in request.Items)
-        {
-            if (item.Quantity <= 0)
-                throw new ArgumentException("Item quantity must be greater than zero.");
-            var product = await _products.GetByIdAsync(item.ProductId, ct)
-                ?? throw new KeyNotFoundException($"Product {item.ProductId} not found.");
-
-            product.DeductStock(item.Quantity, order.Id);
-            await _products.UpdateAsync(product, ct);
-
-            order.Items.Add(new OrderItem
+            var order = new Order
             {
-                OrderId = order.Id,
-                ProductId = product.Id,
-                ProductName = product.Name,
-                UnitPrice = product.Price,
-                Quantity = item.Quantity
-            });
-        }
+                OrderNumber = $"SF-{await _orders.NextOrderNumberAsync(token):D4}"
+            };
 
-        order.MarkCreated();
-        await _orders.AddAsync(order, ct);
-        await _uow.SaveChangesAsync(ct);
-        return OrderDto.From(order);
+            foreach (var item in orderedItems)
+            {
+                if (item.Quantity <= 0)
+                    throw new ArgumentException("Item quantity must be greater than zero.");
+                var product = await _products.GetByIdForUpdateAsync(item.ProductId, token)
+                    ?? throw new KeyNotFoundException($"Product {item.ProductId} not found.");
+
+                product.DeductStock(item.Quantity, order.Id);
+                await _products.UpdateAsync(product, token);
+
+                order.Items.Add(new OrderItem
+                {
+                    OrderId = order.Id,
+                    ProductId = product.Id,
+                    ProductName = product.Name,
+                    UnitPrice = product.Price,
+                    Quantity = item.Quantity
+                });
+            }
+
+            order.MarkCreated();
+            await _orders.AddAsync(order, token);
+            await _uow.SaveChangesAsync(token);
+            return OrderDto.From(order);
+        }, ct);
     }
 
-    /// <summary>Cancels an order, restores stock and emits OrderCancelled + StockRestored events.</summary>
+    /// <summary>Cancels an order, restores stock under ordered row locks, and emits OrderCancelled + StockRestored events.</summary>
     public async Task<OrderDto> CancelAsync(Guid id, CancellationToken ct = default)
     {
-        var order = await _orders.GetByIdAsync(id, ct)
-            ?? throw new KeyNotFoundException($"Order {id} not found.");
-        order.Cancel();
-
-        foreach (var item in order.Items)
+        return await _uow.ExecuteInTransactionAsync(async token =>
         {
-            var product = await _products.GetByIdAsync(item.ProductId, ct);
-            if (product is not null)
-            {
-                product.RestoreStock(item.Quantity, order.Id);
-                await _products.UpdateAsync(product, ct);
-            }
-        }
+            var order = await _orders.GetByIdForUpdateAsync(id, token)
+                ?? throw new KeyNotFoundException($"Order {id} not found.");
+            order.Cancel();
 
-        await _orders.UpdateAsync(order, ct);
-        await _uow.SaveChangesAsync(ct);
-        return OrderDto.From(order);
+            foreach (var item in order.Items.OrderBy(i => i.ProductId))
+            {
+                var product = await _products.GetByIdForUpdateAsync(item.ProductId, token);
+                if (product is not null)
+                {
+                    product.RestoreStock(item.Quantity, order.Id);
+                    await _products.UpdateAsync(product, token);
+                }
+            }
+
+            await _orders.UpdateAsync(order, token);
+            await _uow.SaveChangesAsync(token);
+            return OrderDto.From(order);
+        }, ct);
     }
 
     public async Task<OrderDto> CompleteAsync(Guid id, CancellationToken ct = default)

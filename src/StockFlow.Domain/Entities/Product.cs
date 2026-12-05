@@ -16,8 +16,16 @@ public class Product : AggregateRoot
     public int StockQuantity { get; set; }
     public int ReservedQuantity { get; set; }
     public int MinimumStock { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+
+    /// <summary>Refreshes the optimistic concurrency token whenever mutable state changes.</summary>
+    private void Touch()
+    {
+        UpdatedAt = DateTime.UtcNow;
+        ConcurrencyStamp = Guid.NewGuid();
+    }
 
     /// <summary>Units currently available for new purchases (physical stock minus active checkout reservations).</summary>
     public int AvailableStock => Math.Max(0, StockQuantity - ReservedQuantity);
@@ -57,7 +65,7 @@ public class Product : AggregateRoot
         Price = price;
         StockQuantity = stockQuantity;
         MinimumStock = minimumStock;
-        UpdatedAt = DateTime.UtcNow;
+        Touch();
 
         RaiseEvent(new ProductUpdatedEvent(Id, Name, Sku, Category, Price, StockQuantity, MinimumStock, IsLowStock));
         if (IsLowStock)
@@ -78,7 +86,7 @@ public class Product : AggregateRoot
                 $"Insufficient stock for '{Name}' (SKU {Sku}). Requested {quantity}, available {AvailableStock}.");
 
         StockQuantity -= quantity;
-        UpdatedAt = DateTime.UtcNow;
+        Touch();
 
         RaiseEvent(new StockDeductedEvent(Id, Sku, Name, quantity, StockQuantity, MinimumStock, orderId));
         if (IsLowStock)
@@ -91,7 +99,7 @@ public class Product : AggregateRoot
             throw new ArgumentException("Quantity must be greater than zero.", nameof(quantity));
 
         StockQuantity += quantity;
-        UpdatedAt = DateTime.UtcNow;
+        Touch();
 
         RaiseEvent(new StockRestoredEvent(Id, Sku, Name, quantity, StockQuantity, MinimumStock, orderId));
     }
@@ -106,7 +114,7 @@ public class Product : AggregateRoot
                 $"Insufficient available stock for '{Name}' (SKU {Sku}). Requested {quantity}, available {AvailableStock}.");
 
         ReservedQuantity += quantity;
-        UpdatedAt = DateTime.UtcNow;
+        Touch();
 
         RaiseEvent(new StockReservedEvent(Id, Sku, Name, quantity, ReservedQuantity, AvailableStock, orderId, expiresAt));
     }
@@ -123,7 +131,7 @@ public class Product : AggregateRoot
 
         ReservedQuantity -= quantity;
         StockQuantity -= quantity;
-        UpdatedAt = DateTime.UtcNow;
+        Touch();
 
         RaiseEvent(new StockDeductedEvent(Id, Sku, Name, quantity, StockQuantity, MinimumStock, orderId));
         if (IsLowStock)
@@ -138,7 +146,7 @@ public class Product : AggregateRoot
 
         var toRelease = Math.Min(quantity, ReservedQuantity);
         ReservedQuantity -= toRelease;
-        UpdatedAt = DateTime.UtcNow;
+        Touch();
 
         RaiseEvent(new StockReservationReleasedEvent(Id, Sku, Name, toRelease, ReservedQuantity, AvailableStock, orderId, reason));
     }

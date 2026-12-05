@@ -218,6 +218,7 @@ Schema changes are managed via versioned Entity Framework Core 8 migrations appl
 
 1. `20261204205906_InitialCreate` — Initial schema (`Categories`, `Products`, `Orders`, `OrderItems`, `Users`, `RefreshTokens`, `OutboxMessages`, `EventLogs`, `StockAlerts`, `DashboardSnapshots`).
 2. `20261204221350_AddEcommerceCheckoutImagesAndSettings` — Adds `Products.ImageUrl`, `Products.ReservedQuantity`, checkout payment fields on `Orders` (`UserId`, `PaymentMethod`, `PaymentExpiresAt`, `PaidAt`, `PaymentReference`), and the `SystemSettings` table for runtime checkout timeout configuration.
+3. `20261205021213_AddConcurrencySequenceAndIdempotency` — Adds `Products.ConcurrencyStamp` optimistic concurrency token, PostgreSQL `order_number_seq` sequence for collision-free `OrderNumber` generation, and `IdempotencyRecords` table for `Idempotency-Key` replay protection.
 
 ---
 
@@ -323,7 +324,8 @@ npm run typecheck
 - **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=8.0-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
 - **Frontend Linter:** Configured via `frontend/.oxlintrc.json` (157 rules across `react`, `typescript`, `oxc`, `import` including React 19 `rules-of-hooks` & `set-state-in-effect`) and enforced in CI (`npm run lint` with `--deny-warnings` + `npm run typecheck`).
 
-**68 xUnit tests** across 8 suites (**0 warnings, 0 errors**):
+**73 xUnit tests** across 9 suites (**0 warnings, 0 errors**):
+- **`ConcurrencyAndIdempotencyTests` (5):** `Product.ConcurrencyStamp` token refresh on every mutation, optimistic `ConcurrencyConflictException` on stale stamp, `IdempotencyService` checkout replay without double stock hold, `409 Conflict` on key reuse with different payload, and per-user/endpoint isolation.
 - **`ProductTests` (7)** & **`DomainEventsAndEntitiesTests` (8):** stock deduction/restoration, reservation holds, low-stock flags, order totals and transitions, `Category`/`User`/`RefreshToken` invariants, and all domain events.
 - **`OrderServiceTests` (6)** & **`CategoryAndPaginationTests` (4):** order creation/cancellation stock integrity, duplicate SKU/category validation, category entity auto-creation/linking/delete guard, pagination & filtering across products/orders/events, and dashboard metrics aggregation.
 - **`AuthServiceTests` (9)** & **`TodoFeaturesTests` (6):** PBKDF2-SHA256 random-salt hashing & invalid-hash rejection, JWT claim issuance, register/login by username or email, inactive-user rejection, refresh token rotation, reuse rejection, revocation, and user profile lookup.
@@ -349,10 +351,10 @@ npm run typecheck
 ## TODO — Production-Readiness & Senior Architecture Roadmap
 
 ### 1. Concurrency & Consistency / Concorrência e Consistência
-- [ ] **Optimistic/pessimistic concurrency control on stock:** Add PostgreSQL `xmin` concurrency token (`[ConcurrencyCheck]` / `UseXminAsConcurrencyToken()`) or row-level locks (`SELECT ... FOR UPDATE`) on `Product` during `ReserveStock` and `DeductStock` to prevent overselling under concurrent checkouts.
-- [ ] **PostgreSQL Sequence for `OrderNumber`:** Replace `CountAsync() + 1` in `OrderRepository.NextOrderNumberAsync` with a database sequence (`CREATE SEQUENCE`) to prevent duplicate order numbers under concurrency.
-- [ ] **Multi-replica safe background workers:** Use `FOR UPDATE SKIP LOCKED` (or PostgreSQL advisory locks) in `OutboxPublisherWorker` and `ReservationExpirationWorker` so multiple API/worker replicas never process the same records concurrently.
-- [ ] **API Idempotency (`Idempotency-Key`):** Support `Idempotency-Key` headers on `POST /api/checkout/initiate` and `POST /api/checkout/{orderId}/confirm-payment` to make network retries and double-clicks safe.
+- [x] **Optimistic/pessimistic concurrency control on stock:** Added `Product.ConcurrencyStamp` optimistic concurrency token (`ConcurrencyConflictException` → `409 Conflict`) + transactional ordered row-level locking (`SELECT ... FOR UPDATE` sorted by `ProductId` to prevent deadlocks and overselling).
+- [x] **PostgreSQL Sequence for `OrderNumber`:** Replaced `CountAsync() + 1` with PostgreSQL `order_number_seq` (`SELECT nextval('order_number_seq')::int`) synchronized on startup.
+- [x] **Multi-replica safe background workers:** Upgraded `OutboxPublisherWorker` and `ReservationExpirationWorker` (`ListExpiredAwaitingPaymentForUpdateAsync`) to use `FOR UPDATE SKIP LOCKED` inside transactions.
+- [x] **API Idempotency (`Idempotency-Key`):** Added `IdempotencyRecords` + `IdempotencyService` supporting `Idempotency-Key` headers (with SHA-256 payload hash validation and `X-Idempotent-Replayed: true`) on `POST /api/checkout/initiate` and `POST /api/checkout/{orderId}/confirm-payment`, integrated end-to-end in the frontend.
 
 ### 2. Production Security / Segurança em Produção
 - [ ] **Segment SignalR broadcasts by role/user groups:** Replace `Clients.All.SendAsync(...)` in `StockFlowHub` with SignalR Groups (`Admins` for audit/alerts/admin dashboard, `User:{userId}` for customer order updates) so `Customer` users never receive administrative events.

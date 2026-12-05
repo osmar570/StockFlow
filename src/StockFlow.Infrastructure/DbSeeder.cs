@@ -131,6 +131,21 @@ public static class DbSeeder
             eventsStaged = true;
         }
 
+        // Keep PostgreSQL order_number_seq synchronized with any existing seeded/migrated orders
+        if (db.Database.IsRelational())
+        {
+            await db.Database.ExecuteSqlRawAsync("""
+                SELECT setval(
+                    'order_number_seq',
+                    GREATEST(
+                        1,
+                        COALESCE((SELECT MAX(CAST(SUBSTRING("OrderNumber" FROM '[0-9]+$') AS integer)) FROM "Orders"), 0)
+                    ),
+                    EXISTS (SELECT 1 FROM "Orders")
+                );
+                """);
+        }
+
         if (eventsStaged)
             outboxSignal?.Notify();
     }

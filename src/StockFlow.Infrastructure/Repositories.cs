@@ -1,4 +1,6 @@
+using System.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using StockFlow.Application;
 using StockFlow.Domain.Entities;
 using StockFlow.Infrastructure.Messaging;
@@ -123,6 +125,20 @@ public class SystemSettingRepository : ISystemSettingRepository
     }
 }
 
+public class IdempotencyRepository : IIdempotencyRepository
+{
+    private readonly AppDbContext _db;
+    public IdempotencyRepository(AppDbContext db) => _db = db;
+
+    public Task<IdempotencyRecord?> GetAsync(string key, Guid userId, string endpoint, CancellationToken ct = default) =>
+        _db.IdempotencyRecords.FirstOrDefaultAsync(
+            r => r.Key == key && r.UserId == userId && r.Endpoint == endpoint,
+            ct);
+
+    public async Task AddAsync(IdempotencyRecord record, CancellationToken ct = default) =>
+        await _db.IdempotencyRecords.AddAsync(record, ct);
+}
+
 public class ProductRepository : IProductRepository
 {
     private readonly AppDbContext _db;
@@ -166,6 +182,17 @@ public class ProductRepository : IProductRepository
 
     public Task<Product?> GetByIdAsync(Guid id, CancellationToken ct = default) =>
         _db.Products.Include(p => p.CategoryEntity).FirstOrDefaultAsync(p => p.Id == id, ct);
+
+    public Task<Product?> GetByIdForUpdateAsync(Guid id, CancellationToken ct = default)
+    {
+        if (!_db.Database.IsRelational())
+            return GetByIdAsync(id, ct);
+
+        return _db.Products
+            .FromSqlInterpolated($"SELECT * FROM \"Products\" WHERE \"Id\" = {id} FOR UPDATE")
+            .Include(p => p.CategoryEntity)
+            .FirstOrDefaultAsync(ct);
+    }
 
     public Task<Product?> GetBySkuAsync(string sku, CancellationToken ct = default) =>
         _db.Products.Include(p => p.CategoryEntity).FirstOrDefaultAsync(p => p.Sku == sku, ct);
@@ -231,6 +258,24 @@ public class OrderRepository : IOrderRepository
             .Where(o => o.Status == OrderStatus.AwaitingPayment && o.PaymentExpiresAt != null && o.PaymentExpiresAt <= utcNow)
             .ToListAsync(ct);
 
+    public Task<List<Order>> ListExpiredAwaitingPaymentForUpdateAsync(DateTime utcNow, int batchSize = 50, CancellationToken ct = default)
+    {
+        if (!_db.Database.IsRelational())
+            return ListExpiredAwaitingPaymentAsync(utcNow, ct);
+
+        var status = OrderStatus.AwaitingPayment.ToString();
+        return _db.Orders
+            .FromSqlInterpolated($"""
+                SELECT * FROM "Orders"
+                WHERE "Status" = {status} AND "PaymentExpiresAt" IS NOT NULL AND "PaymentExpiresAt" <= {utcNow}
+                ORDER BY "PaymentExpiresAt"
+                LIMIT {batchSize}
+                FOR UPDATE SKIP LOCKED
+                """)
+            .Include(o => o.Items)
+            .ToListAsync(ct);
+    }
+
     private IQueryable<Order> BuildFilter(OrderStatus? status, DateTime? from, DateTime? to)
     {
         var query = _db.Orders.Include(o => o.Items).AsQueryable();
@@ -243,8 +288,43 @@ public class OrderRepository : IOrderRepository
     public Task<Order?> GetByIdAsync(Guid id, CancellationToken ct = default) =>
         _db.Orders.Include(o => o.Items).FirstOrDefaultAsync(o => o.Id == id, ct);
 
-    public Task<int> NextOrderNumberAsync(CancellationToken ct = default) =>
-        _db.Orders.CountAsync(ct).ContinueWith(t => t.Result + 1, ct);
+    public Task<Order?> GetByIdForUpdateAsync(Guid id, CancellationToken ct = default)
+    {
+        if (!_db.Database.IsRelational())
+            return GetByIdAsync(id, ct);
+
+        return _db.Orders
+            .FromSqlInterpolated($"SELECT * FROM \"Orders\" WHERE \"Id\" = {id} FOR UPDATE")
+            .Include(o => o.Items)
+            .FirstOrDefaultAsync(ct);
+    }
+
+    public async Task<int> NextOrderNumberAsync(CancellationToken ct = default)
+    {
+        if (!_db.Database.IsRelational())
+            return await _db.Orders.CountAsync(ct) + 1;
+
+        var conn = _db.Database.GetDbConnection();
+        var shouldClose = conn.State != ConnectionState.Open;
+        if (shouldClose)
+            await conn.OpenAsync(ct);
+
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT nextval('order_number_seq')::int";
+            if (_db.Database.CurrentTransaction is { } currentTx)
+                cmd.Transaction = currentTx.GetDbTransaction();
+
+            var scalar = await cmd.ExecuteScalarAsync(ct);
+            return Convert.ToInt32(scalar);
+        }
+        finally
+        {
+            if (shouldClose && conn.State == ConnectionState.Open)
+                await conn.CloseAsync();
+        }
+    }
 
     public async Task AddAsync(Order order, CancellationToken ct = default) =>
         await _db.Orders.AddAsync(order, ct);
@@ -386,9 +466,28 @@ public class UnitOfWork : IUnitOfWork
     public async Task SaveChangesAsync(CancellationToken ct = default)
     {
         var stagedCount = _db.StageDomainEventsToOutbox();
-        await _db.SaveChangesAsync(ct);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            throw new ConcurrencyConflictException(
+                "The resource was modified by another concurrent request. Please retry.", ex);
+        }
 
         if (stagedCount > 0)
             _outboxSignal?.Notify();
+    }
+
+    public async Task<T> ExecuteInTransactionAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct = default)
+    {
+        if (!_db.Database.IsRelational() || _db.Database.CurrentTransaction is not null)
+            return await operation(ct);
+
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        var result = await operation(ct);
+        await tx.CommitAsync(ct);
+        return result;
     }
 }
