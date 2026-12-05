@@ -19,8 +19,6 @@ export default function EventsPage() {
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
     try {
       const [evts, alts] = await Promise.all([
         api.listEvents(filter || undefined, page, 15),
@@ -28,6 +26,7 @@ export default function EventsPage() {
       ]);
       setPaged(evts);
       setAlerts(alts);
+      setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load events.');
     } finally {
@@ -36,7 +35,7 @@ export default function EventsPage() {
   }, [filter, page, activeOnly]);
 
   useEffect(() => {
-    void load();
+    void Promise.resolve().then(load);
   }, [load]);
 
   // Live push from RabbitMQ consumers via SignalR WebSockets

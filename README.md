@@ -306,11 +306,22 @@ npm run dev
 
 ---
 
-## Tests / Testes
+## Tests & Linters / Testes e Linters
 
 ```bash
-dotnet test StockFlow.sln -c Release
+# Backend linter (Roslyn analyzers + dotnet format) & unit tests
+dotnet format StockFlow.sln --verify-no-changes --severity warn
+dotnet build StockFlow.sln -c Release -warnaserror
+dotnet test StockFlow.sln -c Release --no-build
+
+# Frontend linter (oxlint --deny-warnings) & TypeScript typecheck
+cd frontend
+npm run lint
+npm run typecheck
 ```
+
+- **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=latest-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
+- **Frontend Linter:** Configured via `frontend/.oxlintrc.json` (157 rules across `react`, `typescript`, `oxc`, `import` including React 19 `rules-of-hooks` & `set-state-in-effect`) and enforced in CI (`npm run lint` with `--deny-warnings` + `npm run typecheck`).
 
 **68 xUnit tests** across 8 suites (**0 warnings, 0 errors**):
 - **`ProductTests` (7)** & **`DomainEventsAndEntitiesTests` (8):** stock deduction/restoration, reservation holds, low-stock flags, order totals and transitions, `Category`/`User`/`RefreshToken` invariants, and all domain events.

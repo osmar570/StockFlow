@@ -7,9 +7,11 @@ public record PagedResult<T>(
     int Page,
     int PageSize,
     int TotalCount,
-    int TotalPages)
+    int TotalPages);
+
+public static class PagedResult
 {
-    public static PagedResult<T> Create(List<T> items, int page, int pageSize, int totalCount)
+    public static PagedResult<T> Create<T>(List<T> items, int page, int pageSize, int totalCount)
     {
         var totalPages = totalCount == 0 ? 1 : (int)Math.Ceiling(totalCount / (double)pageSize);
         return new PagedResult<T>(items, page, pageSize, totalCount, totalPages);

@@ -107,96 +107,96 @@ public class EventProcessingService
         switch (envelope.RoutingKey)
         {
             case "stock.low":
-            {
-                var evt = JsonSerializer.Deserialize<LowStockAlertEvent>(envelope.Payload, JsonOptions);
-                if (evt is null) return;
-
-                var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
-                if (existing is null)
                 {
-                    changed = new StockAlert
+                    var evt = JsonSerializer.Deserialize<LowStockAlertEvent>(envelope.Payload, JsonOptions);
+                    if (evt is null) return;
+
+                    var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
+                    if (existing is null)
                     {
-                        ProductId = evt.ProductId,
-                        ProductName = evt.ProductName,
-                        Sku = evt.Sku,
-                        CurrentStock = evt.CurrentStock,
-                        MinimumStock = evt.MinimumStock,
-                        Status = StockAlertStatus.Active,
-                        TriggeredAt = envelope.OccurredAt
-                    };
-                    await _alerts.AddAsync(changed, ct);
-                }
-                else
-                {
-                    existing.ProductName = evt.ProductName;
-                    existing.Sku = evt.Sku;
-                    existing.CurrentStock = evt.CurrentStock;
-                    existing.MinimumStock = evt.MinimumStock;
-                    await _alerts.UpdateAsync(existing, ct);
-                    changed = existing;
-                }
-                await _uow.SaveChangesAsync(ct);
-                break;
-            }
-            case "stock.restored":
-            {
-                var evt = JsonSerializer.Deserialize<StockRestoredEvent>(envelope.Payload, JsonOptions);
-                if (evt is null) return;
-
-                var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
-                if (existing is not null)
-                {
-                    if (evt.NewStockQuantity > evt.MinimumStock)
-                        existing.Resolve(evt.NewStockQuantity);
+                        changed = new StockAlert
+                        {
+                            ProductId = evt.ProductId,
+                            ProductName = evt.ProductName,
+                            Sku = evt.Sku,
+                            CurrentStock = evt.CurrentStock,
+                            MinimumStock = evt.MinimumStock,
+                            Status = StockAlertStatus.Active,
+                            TriggeredAt = envelope.OccurredAt
+                        };
+                        await _alerts.AddAsync(changed, ct);
+                    }
                     else
-                        existing.CurrentStock = evt.NewStockQuantity;
-
-                    await _alerts.UpdateAsync(existing, ct);
+                    {
+                        existing.ProductName = evt.ProductName;
+                        existing.Sku = evt.Sku;
+                        existing.CurrentStock = evt.CurrentStock;
+                        existing.MinimumStock = evt.MinimumStock;
+                        await _alerts.UpdateAsync(existing, ct);
+                        changed = existing;
+                    }
                     await _uow.SaveChangesAsync(ct);
-                    changed = existing;
+                    break;
                 }
-                break;
-            }
+            case "stock.restored":
+                {
+                    var evt = JsonSerializer.Deserialize<StockRestoredEvent>(envelope.Payload, JsonOptions);
+                    if (evt is null) return;
+
+                    var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
+                    if (existing is not null)
+                    {
+                        if (evt.NewStockQuantity > evt.MinimumStock)
+                            existing.Resolve(evt.NewStockQuantity);
+                        else
+                            existing.CurrentStock = evt.NewStockQuantity;
+
+                        await _alerts.UpdateAsync(existing, ct);
+                        await _uow.SaveChangesAsync(ct);
+                        changed = existing;
+                    }
+                    break;
+                }
             case "product.updated":
-            {
-                var evt = JsonSerializer.Deserialize<ProductUpdatedEvent>(envelope.Payload, JsonOptions);
-                if (evt is null) return;
+                {
+                    var evt = JsonSerializer.Deserialize<ProductUpdatedEvent>(envelope.Payload, JsonOptions);
+                    if (evt is null) return;
 
-                var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
-                if (existing is not null && !evt.IsLowStock)
-                {
-                    existing.Resolve(evt.StockQuantity);
-                    await _alerts.UpdateAsync(existing, ct);
-                    await _uow.SaveChangesAsync(ct);
-                    changed = existing;
+                    var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
+                    if (existing is not null && !evt.IsLowStock)
+                    {
+                        existing.Resolve(evt.StockQuantity);
+                        await _alerts.UpdateAsync(existing, ct);
+                        await _uow.SaveChangesAsync(ct);
+                        changed = existing;
+                    }
+                    else if (existing is not null && evt.IsLowStock)
+                    {
+                        existing.ProductName = evt.Name;
+                        existing.Sku = evt.Sku;
+                        existing.CurrentStock = evt.StockQuantity;
+                        existing.MinimumStock = evt.MinimumStock;
+                        await _alerts.UpdateAsync(existing, ct);
+                        await _uow.SaveChangesAsync(ct);
+                        changed = existing;
+                    }
+                    break;
                 }
-                else if (existing is not null && evt.IsLowStock)
-                {
-                    existing.ProductName = evt.Name;
-                    existing.Sku = evt.Sku;
-                    existing.CurrentStock = evt.StockQuantity;
-                    existing.MinimumStock = evt.MinimumStock;
-                    await _alerts.UpdateAsync(existing, ct);
-                    await _uow.SaveChangesAsync(ct);
-                    changed = existing;
-                }
-                break;
-            }
             case "product.deleted":
-            {
-                var evt = JsonSerializer.Deserialize<ProductDeletedEvent>(envelope.Payload, JsonOptions);
-                if (evt is null) return;
-
-                var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
-                if (existing is not null)
                 {
-                    existing.Resolve(0);
-                    await _alerts.UpdateAsync(existing, ct);
-                    await _uow.SaveChangesAsync(ct);
-                    changed = existing;
+                    var evt = JsonSerializer.Deserialize<ProductDeletedEvent>(envelope.Payload, JsonOptions);
+                    if (evt is null) return;
+
+                    var existing = await _alerts.GetActiveByProductIdAsync(evt.ProductId, ct);
+                    if (existing is not null)
+                    {
+                        existing.Resolve(0);
+                        await _alerts.UpdateAsync(existing, ct);
+                        await _uow.SaveChangesAsync(ct);
+                        changed = existing;
+                    }
+                    break;
                 }
-                break;
-            }
         }
 
         if (changed is not null)

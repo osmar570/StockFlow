@@ -14,13 +14,12 @@ export default function UsersAndSettingsPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
     try {
       const [userList, cfg] = await Promise.all([api.listUsers(), api.getCheckoutSettings()]);
       setUsers(userList);
       setSettings(cfg);
       setTimeoutMinutes(cfg.reservationTimeoutMinutes);
+      setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load users and settings.');
     } finally {
@@ -29,7 +28,7 @@ export default function UsersAndSettingsPage() {
   }, []);
 
   useEffect(() => {
-    void load();
+    void Promise.resolve().then(load);
   }, [load]);
 
   async function handleSaveTimeout(e: FormEvent) {

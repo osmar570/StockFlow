@@ -130,8 +130,6 @@ export default function StorePage({
 
   const loadCatalog = useCallback(
     async (forceRefresh = false) => {
-      setLoading(true);
-      setError(null);
       try {
         const [{ data, fromCache: hit }, cats, cfg] = await Promise.all([
           api.listProductsCached(search || undefined, categoryId || undefined, false, page, 6, forceRefresh),
@@ -143,6 +141,7 @@ export default function StorePage({
         setCategories(cats);
         setCheckoutConfig(cfg);
         setCacheStats(getProductCacheStats());
+        setError(null);
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Failed to load store catalog.');
       } finally {
@@ -163,8 +162,8 @@ export default function StorePage({
   }, [isAuthenticated, ordersPage]);
 
   useEffect(() => {
-    if (activeTab === 'catalog') void loadCatalog(false);
-    if (activeTab === 'orders' && isAuthenticated) void loadMyOrders();
+    if (activeTab === 'catalog') void Promise.resolve().then(() => loadCatalog(false));
+    if (activeTab === 'orders' && isAuthenticated) void Promise.resolve().then(loadMyOrders);
     if (activeTab === 'cart') {
       void api.getCheckoutConfig().then(setCheckoutConfig).catch(() => {});
     }

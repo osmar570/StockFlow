@@ -47,7 +47,6 @@ export default function HealthPage() {
 
   const runCheck = useCallback(async () => {
     setChecking(true);
-    setError(null);
     try {
       const [details, probeResults] = await Promise.all([
         api.getDetailedHealth(),
@@ -55,6 +54,7 @@ export default function HealthPage() {
       ]);
       setHealth(details);
       setProbes(probeResults);
+      setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to run health diagnostics.');
       const probeResults = await Promise.all(API_PROBES.map((p) => api.probeEndpoint(p.name, p.path)));
@@ -66,7 +66,7 @@ export default function HealthPage() {
   }, []);
 
   useEffect(() => {
-    void runCheck();
+    void Promise.resolve().then(runCheck);
     return realtime.onStatusChange(setRtStatus);
   }, [runCheck]);
 

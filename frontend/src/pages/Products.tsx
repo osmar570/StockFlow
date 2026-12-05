@@ -52,8 +52,6 @@ export default function ProductsPage() {
 
   const load = useCallback(
     async (forceRefresh = false) => {
-      setLoading(true);
-      setError(null);
       try {
         const [{ data: prodResult, fromCache: hit }, catList] = await Promise.all([
           api.listProductsCached(search || undefined, categoryFilter || undefined, lowStockOnly, page, 10, forceRefresh),
@@ -62,6 +60,7 @@ export default function ProductsPage() {
         setPaged(prodResult);
         setFromCache(hit);
         setCategories(catList);
+        setError(null);
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Failed to load products.');
       } finally {
@@ -72,7 +71,7 @@ export default function ProductsPage() {
   );
 
   useEffect(() => {
-    void load(false);
+    void Promise.resolve().then(() => load(false));
   }, [load]);
 
   async function handleImageFile(e: ChangeEvent<HTMLInputElement>) {

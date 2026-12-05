@@ -24,8 +24,6 @@ export default function OrdersPage() {
   const [creating, setCreating] = useState(false);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
     try {
       const [o, p] = await Promise.all([
         api.listOrders(status || undefined, page, 10),
@@ -33,6 +31,7 @@ export default function OrdersPage() {
       ]);
       setPaged(o);
       setProducts(p.items);
+      setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load orders.');
     } finally {
@@ -41,7 +40,7 @@ export default function OrdersPage() {
   }, [status, page]);
 
   useEffect(() => {
-    void load();
+    void Promise.resolve().then(load);
   }, [load]);
 
   async function handleCreate(e: FormEvent) {

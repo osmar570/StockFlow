@@ -218,7 +218,7 @@ public class CheckoutService
         var safePage = Math.Max(1, page);
         var safeSize = Math.Clamp(pageSize, 1, 100);
         var (items, total) = await _orders.ListByUserPagedAsync(userId, safePage, safeSize, ct);
-        return PagedResult<OrderDto>.Create(items.Select(OrderDto.From).ToList(), safePage, safeSize, total);
+        return PagedResult.Create(items.Select(OrderDto.From).ToList(), safePage, safeSize, total);
     }
 
     private async Task ReleaseOrderReservationAsync(Order order, string reason, CancellationToken ct)

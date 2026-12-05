@@ -110,7 +110,7 @@ public class ProductService
         var safePage = Math.Max(1, page);
         var safeSize = Math.Clamp(pageSize, 1, 100);
         var (items, total) = await _products.ListPagedAsync(search, category, categoryId, lowStockOnly, safePage, safeSize, ct);
-        return PagedResult<ProductDto>.Create(items.Select(ProductDto.From).ToList(), safePage, safeSize, total);
+        return PagedResult.Create(items.Select(ProductDto.From).ToList(), safePage, safeSize, total);
     }
 
     public async Task<ProductDto> GetAsync(Guid id, CancellationToken ct = default)
@@ -249,7 +249,7 @@ public class OrderService
         var safePage = Math.Max(1, page);
         var safeSize = Math.Clamp(pageSize, 1, 100);
         var (items, total) = await _orders.ListPagedAsync(status, from, to, safePage, safeSize, ct);
-        return PagedResult<OrderDto>.Create(items.Select(OrderDto.From).ToList(), safePage, safeSize, total);
+        return PagedResult.Create(items.Select(OrderDto.From).ToList(), safePage, safeSize, total);
     }
 
     public async Task<OrderDto> GetAsync(Guid id, CancellationToken ct = default)
@@ -394,7 +394,7 @@ public class EventQueryService
         var safePage = Math.Max(1, page);
         var safeSize = Math.Clamp(pageSize, 1, 100);
         var (items, total) = await _eventLogs.ListPagedAsync(eventType, safePage, safeSize, ct);
-        return PagedResult<EventLogDto>.Create(items.Select(EventLogDto.From).ToList(), safePage, safeSize, total);
+        return PagedResult.Create(items.Select(EventLogDto.From).ToList(), safePage, safeSize, total);
     }
 
     public async Task<List<StockAlertDto>> ListAlertsAsync(bool activeOnly = true, CancellationToken ct = default)

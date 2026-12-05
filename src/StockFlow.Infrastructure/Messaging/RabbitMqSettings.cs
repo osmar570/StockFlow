@@ -38,7 +38,7 @@ public class OutboxMessage
 }
 
 /// <summary>In-process signal to wake up the Outbox publisher immediately after a database commit.</summary>
-public sealed class OutboxSignal
+public sealed class OutboxSignal : IDisposable
 {
     private readonly SemaphoreSlim _signal = new(0, 1);
 
@@ -53,4 +53,6 @@ public sealed class OutboxSignal
 
     public Task<bool> WaitAsync(TimeSpan timeout, CancellationToken ct) =>
         _signal.WaitAsync(timeout, ct);
+
+    public void Dispose() => _signal.Dispose();
 }
