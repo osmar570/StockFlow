@@ -3,7 +3,6 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using StockFlow.Application;
-using StockFlow.Domain.Entities;
 
 namespace StockFlow.Api.Controllers;
 
@@ -30,13 +29,8 @@ public class AuthController : ControllerBase
     [EnableRateLimiting(RateLimitPolicies.Auth)]
     public async Task<ActionResult<AuthResponse>> Register([FromBody] RegisterRequest request, CancellationToken ct = default)
     {
-        try
-        {
-            var result = await _auth.RegisterAsync(request, ct);
-            return CreatedAtAction(nameof(Me), result);
-        }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        var result = await _auth.RegisterAsync(request, ct);
+        return CreatedAtAction(nameof(Me), result);
     }
 
     /// <summary>Rotates a valid refresh token and issues a new JWT + Refresh Token pair.</summary>
@@ -88,41 +82,27 @@ public class CategoriesController : ControllerBase
     [HttpGet("{id:guid}")]
     [AllowAnonymous]
     public async Task<ActionResult<CategoryDto>> Get(Guid id, CancellationToken ct = default)
-    {
-        try { return Ok(await _service.GetAsync(id, ct)); }
-        catch (KeyNotFoundException) { return NotFound(); }
-    }
+        => Ok(await _service.GetAsync(id, ct));
 
     [HttpPost]
     [Authorize(Roles = "Admin")]
     public async Task<ActionResult<CategoryDto>> Create([FromBody] CreateCategoryRequest request, CancellationToken ct = default)
     {
-        try
-        {
-            var created = await _service.CreateAsync(request, ct);
-            return CreatedAtAction(nameof(Get), new { id = created.Id }, created);
-        }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        var created = await _service.CreateAsync(request, ct);
+        return CreatedAtAction(nameof(Get), new { id = created.Id }, created);
     }
 
     [HttpPut("{id:guid}")]
     [Authorize(Roles = "Admin")]
     public async Task<ActionResult<CategoryDto>> Update(Guid id, [FromBody] UpdateCategoryRequest request, CancellationToken ct = default)
-    {
-        try { return Ok(await _service.UpdateAsync(id, request, ct)); }
-        catch (KeyNotFoundException) { return NotFound(); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
-    }
+        => Ok(await _service.UpdateAsync(id, request, ct));
 
     [HttpDelete("{id:guid}")]
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct = default)
     {
-        try { await _service.DeleteAsync(id, ct); return NoContent(); }
-        catch (KeyNotFoundException) { return NotFound(); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+        await _service.DeleteAsync(id, ct);
+        return NoContent();
     }
 }
 
@@ -155,10 +135,7 @@ public class ProductsController : ControllerBase
     [HttpGet("{id:guid}")]
     [AllowAnonymous]
     public async Task<ActionResult<ProductDto>> Get(Guid id, CancellationToken ct = default)
-    {
-        try { return Ok(await _service.GetAsync(id, ct)); }
-        catch (KeyNotFoundException) { return NotFound(); }
-    }
+        => Ok(await _service.GetAsync(id, ct));
 
     [HttpPost("upload-image")]
     [Authorize(Roles = "Admin")]
@@ -166,25 +143,17 @@ public class ProductsController : ControllerBase
     public async Task<ActionResult<object>> UploadImage(IFormFile? file, CancellationToken ct = default)
     {
         if (file is null || file.Length == 0)
-            return BadRequest(new { message = "Please select an image file to upload." });
+            throw new ArgumentException("Please select an image file to upload.");
 
         if (file.Length > ImageUploadValidator.MaxImageSizeBytes)
-            return BadRequest(new { message = "Image exceeds the maximum allowed size of 5 MB." });
+            throw new ArgumentException("Image exceeds the maximum allowed size of 5 MB.");
 
         await using var buffer = new MemoryStream((int)Math.Min(file.Length, ImageUploadValidator.MaxImageSizeBytes));
         await file.CopyToAsync(buffer, ct);
 
-        ImageValidationResult validated;
-        try
-        {
-            var raw = buffer.GetBuffer();
-            var headerLen = (int)Math.Min(buffer.Length, ImageUploadValidator.HeaderBytesRequired);
-            validated = ImageUploadValidator.Validate(file.FileName, buffer.Length, raw.AsSpan(0, headerLen));
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
+        var raw = buffer.GetBuffer();
+        var headerLen = (int)Math.Min(buffer.Length, ImageUploadValidator.HeaderBytesRequired);
+        var validated = ImageUploadValidator.Validate(file.FileName, buffer.Length, raw.AsSpan(0, headerLen));
 
         buffer.Position = 0;
         var fileName = $"{Guid.NewGuid():N}{validated.NormalizedExtension}";
@@ -197,32 +166,20 @@ public class ProductsController : ControllerBase
     [Authorize(Roles = "Admin")]
     public async Task<ActionResult<ProductDto>> Create([FromBody] CreateProductRequest request, CancellationToken ct = default)
     {
-        try
-        {
-            var created = await _service.CreateAsync(request, ct);
-            return CreatedAtAction(nameof(Get), new { id = created.Id }, created);
-        }
-        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        var created = await _service.CreateAsync(request, ct);
+        return CreatedAtAction(nameof(Get), new { id = created.Id }, created);
     }
 
     [HttpPut("{id:guid}")]
     [Authorize(Roles = "Admin")]
     public async Task<ActionResult<ProductDto>> Update(Guid id, [FromBody] UpdateProductRequest request, CancellationToken ct = default)
-    {
-        try { return Ok(await _service.UpdateAsync(id, request, ct)); }
-        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
-        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
-    }
+        => Ok(await _service.UpdateAsync(id, request, ct));
 
     [HttpDelete("{id:guid}")]
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct = default)
     {
-        try { await _service.DeleteAsync(id, ct); return NoContent(); }
-        catch (KeyNotFoundException) { return NotFound(); }
+        await _service.DeleteAsync(id, ct);
+        return NoContent();
     }
 }

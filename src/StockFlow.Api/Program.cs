@@ -1,13 +1,21 @@
+using System.Globalization;
 using System.Text;
 using System.Threading.RateLimiting;
+using FluentValidation;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
+using Serilog;
+using Serilog.Events;
+using Serilog.Formatting.Compact;
 using StackExchange.Redis;
 using StockFlow.Api.Hubs;
+using StockFlow.Api.Observability;
 using StockFlow.Application;
 using StockFlow.Application.Events;
 using StockFlow.Infrastructure;
@@ -15,7 +23,39 @@ using StockFlow.Infrastructure.Messaging;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddControllers();
+builder.Host.UseSerilog((_, loggerConfig) =>
+{
+    loggerConfig
+        .MinimumLevel.Information()
+        .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+        .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command", LogEventLevel.Warning)
+        .Enrich.FromLogContext()
+        .Enrich.WithProperty("Service", "StockFlow.Api")
+        .WriteTo.Console(new RenderedCompactJsonFormatter());
+});
+
+var otlpEndpoint = builder.Configuration["OpenTelemetry:OtlpEndpoint"];
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(r => r.AddService("StockFlow.Api", serviceVersion: "1.0.0"))
+    .WithTracing(tracing =>
+    {
+        tracing
+            .AddSource(StockFlowTelemetry.ActivitySourceName)
+            .AddAspNetCoreInstrumentation(o =>
+            {
+                o.Filter = ctx => !ctx.Request.Path.StartsWithSegments("/health");
+            })
+            .AddHttpClientInstrumentation();
+
+        if (!string.IsNullOrWhiteSpace(otlpEndpoint))
+            tracing.AddOtlpExporter(o => o.Endpoint = new Uri(otlpEndpoint));
+    });
+
+builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+builder.Services.AddValidatorsFromAssemblyContaining<CreateProductRequestValidator>();
+builder.Services.AddControllers(o => o.Filters.Add<ValidationActionFilter>());
+
 var signalRBuilder = builder.Services.AddSignalR();
 var redisSettings = builder.Configuration.GetSection("Redis").Get<RedisSettings>() ?? new RedisSettings();
 if (redisSettings.Enabled && !string.IsNullOrWhiteSpace(redisSettings.ConnectionString))
@@ -26,6 +66,7 @@ if (redisSettings.Enabled && !string.IsNullOrWhiteSpace(redisSettings.Connection
         o.Configuration.AbortOnConnectFail = false;
     });
 }
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =>
 {
@@ -33,7 +74,7 @@ builder.Services.AddSwaggerGen(c =>
     {
         Title = "StockFlow API",
         Version = "v1",
-        Description = "Event-driven inventory and orders management API backed by PostgreSQL, RabbitMQ and SignalR."
+        Description = "Event-driven inventory and orders management API backed by PostgreSQL, RabbitMQ, Redis, S3 and SignalR."
     });
     c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
     {
@@ -64,6 +105,12 @@ builder.Services.AddScoped<ProductService>();
 builder.Services.AddScoped<OrderService>();
 builder.Services.AddScoped<DashboardService>();
 builder.Services.AddScoped<EventQueryService>();
+
+// Kubernetes-style Liveness (/health/live) vs Readiness (/health/ready) probes
+builder.Services.AddHealthChecks()
+    .AddCheck<PostgresReadinessHealthCheck>("postgresql", tags: ["ready"])
+    .AddCheck<RabbitMqReadinessHealthCheck>("rabbitmq", tags: ["ready"])
+    .AddCheck<RedisReadinessHealthCheck>("redis", tags: ["ready"]);
 
 var jwt = builder.Configuration.GetSection("Jwt").Get<JwtSettings>() ?? new JwtSettings();
 var validatedJwtSecret = JwtSecretValidator.Validate(jwt, builder.Environment.IsDevelopment());
@@ -107,7 +154,7 @@ builder.Services.AddRateLimiter(options =>
             ? Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds))
             : Math.Max(1, rateLimiting.AuthWindowSeconds);
 
-        context.HttpContext.Response.Headers.RetryAfter = retryAfterSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        context.HttpContext.Response.Headers.RetryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
         await context.HttpContext.Response.WriteAsJsonAsync(new
         {
             message = "Too many requests. Please try again later.",
@@ -133,7 +180,9 @@ builder.Services.AddRateLimiter(options =>
 
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
     {
-        if (!rateLimiting.Enabled || httpContext.Request.Path.StartsWithSegments("/api/health"))
+        if (!rateLimiting.Enabled
+            || httpContext.Request.Path.StartsWithSegments("/api/health")
+            || httpContext.Request.Path.StartsWithSegments("/health"))
             return RateLimitPartition.GetNoLimiter("exempt");
 
         var clientKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
@@ -156,9 +205,44 @@ builder.Services.AddCors(o => o.AddPolicy("Frontend", p => p
     .AllowAnyHeader()
     .AllowAnyMethod()
     .AllowCredentials()
-    .WithExposedHeaders("X-Idempotent-Replayed", "Retry-After")));
+    .WithExposedHeaders("X-Idempotent-Replayed", "Retry-After", StockFlowTelemetry.CorrelationIdHeader, StockFlowTelemetry.TraceIdHeader)));
 
 var app = builder.Build();
+
+var migrateOnly = args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase);
+var runMigrationsOnStartup = migrateOnly || app.Configuration.GetValue<bool>("Database:RunMigrationsOnStartup", true);
+
+if (runMigrationsOnStartup)
+{
+    using var scope = app.Services.CreateScope();
+    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
+    var demoUser = scope.ServiceProvider.GetRequiredService<IOptions<DemoUserSettings>>().Value;
+    var checkoutOpts = scope.ServiceProvider.GetRequiredService<CheckoutOptions>();
+    var signal = scope.ServiceProvider.GetRequiredService<OutboxSignal>();
+
+    for (var attempt = 1; attempt <= 10; attempt++)
+    {
+        try
+        {
+            await DbSeeder.SeedAsync(db, hasher, demoUser, signal, checkoutOpts.ReservationTimeoutMinutes);
+            break;
+        }
+        catch (Exception ex) when (attempt < 10)
+        {
+            logger.LogWarning(ex, "Database not ready yet (attempt {Attempt}/10). Retrying in 2s...", attempt);
+            await Task.Delay(TimeSpan.FromSeconds(2));
+        }
+    }
+}
+
+if (migrateOnly)
+    return;
+
+app.UseMiddleware<CorrelationIdMiddleware>();
+app.UseExceptionHandler();
+app.UseSerilogRequestLogging();
 
 if (app.Environment.IsDevelopment())
 {
@@ -184,33 +268,21 @@ app.UseCors("Frontend");
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions
+{
+    Predicate = _ => false,
+    ResponseWriter = (ctx, report) => HealthCheckResponseWriter.WriteJsonAsync(ctx, report, "liveness")
+}).AllowAnonymous();
+
+app.MapHealthChecks("/health/ready", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("ready"),
+    ResponseWriter = (ctx, report) => HealthCheckResponseWriter.WriteJsonAsync(ctx, report, "readiness")
+}).AllowAnonymous();
+
 app.MapControllers();
 app.MapHub<StockFlowHub>("/hubs/stockflow");
-
-// Apply EF Core migrations and seed initial data with retries for container startup resilience
-using (var scope = app.Services.CreateScope())
-{
-    var logger = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
-    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
-    var demoUser = scope.ServiceProvider.GetRequiredService<IOptions<DemoUserSettings>>().Value;
-    var checkoutOpts = scope.ServiceProvider.GetRequiredService<CheckoutOptions>();
-    var signal = scope.ServiceProvider.GetRequiredService<OutboxSignal>();
-
-    for (var attempt = 1; attempt <= 10; attempt++)
-    {
-        try
-        {
-            await DbSeeder.SeedAsync(db, hasher, demoUser, signal, checkoutOpts.ReservationTimeoutMinutes);
-            break;
-        }
-        catch (Exception ex) when (attempt < 10)
-        {
-            logger.LogWarning(ex, "Database not ready yet (attempt {Attempt}/10). Retrying in 2s...", attempt);
-            await Task.Delay(TimeSpan.FromSeconds(2));
-        }
-    }
-}
 
 app.Run();
 

@@ -220,6 +220,9 @@ Schema changes are managed via versioned Entity Framework Core 8 migrations appl
 2. `20261204221350_AddEcommerceCheckoutImagesAndSettings` — Adds `Products.ImageUrl`, `Products.ReservedQuantity`, checkout payment fields on `Orders` (`UserId`, `PaymentMethod`, `PaymentExpiresAt`, `PaidAt`, `PaymentReference`), and the `SystemSettings` table for runtime checkout timeout configuration.
 3. `20261205021213_AddConcurrencySequenceAndIdempotency` — Adds `Products.ConcurrencyStamp` optimistic concurrency token, PostgreSQL `order_number_seq` sequence for collision-free `OrderNumber` generation, and `IdempotencyRecords` table for `Idempotency-Key` replay protection.
 4. `20261205030000_AddRefreshTokenFamily` — Adds `RefreshTokens.FamilyId` (indexed, backfilled for existing rows) and `RefreshTokens.RevocationReason` to support refresh token reuse detection and full token-family revocation.
+5. `20261205040000_AddOutboxTracingColumns` — Adds `OutboxMessages.CorrelationId` and `OutboxMessages.TraceParent` for distributed W3C trace/correlation propagation across HTTP → Outbox → RabbitMQ → Consumers.
+
+> **Multi-replica safety:** Startup migrations are serialized via a PostgreSQL session advisory lock (`pg_advisory_lock(782654321)`) and can also be run as an isolated Kubernetes init container / job via `dotnet StockFlow.Api.dll --migrate-only` (with `Database__RunMigrationsOnStartup=false` on API replicas).
 
 ---
 
@@ -281,7 +284,9 @@ npm run dev
 
 | Method | Endpoint | Access | Description |
 |---|---|---|---|
-| GET | `/api/health` | Public | Lightweight liveness check (API, PostgreSQL, RabbitMQ) |
+| GET | `/health/live` | Public | Kubernetes liveness probe (process alive, zero external dependency calls) |
+| GET | `/health/ready` | Public | Kubernetes readiness probe verifying PostgreSQL, RabbitMQ, and Redis via ASP.NET Core `AddHealthChecks()` |
+| GET | `/api/health` | Public | Lightweight summary check (API, PostgreSQL, RabbitMQ) |
 | GET | `/api/health/details` | Admin | Full health dashboard diagnostics (PostgreSQL active/max connections, RabbitMQ queues fill/DLQ, migrations & runtime) |
 | POST | `/api/auth/login` | Public | Login with username or email, returns JWT + Refresh Token |
 | POST | `/api/auth/register` | Public | Register a new `Customer` account, returns JWT + Refresh Token |
@@ -329,11 +334,13 @@ npm run typecheck
 - **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=8.0-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
 - **Frontend Linter:** Configured via `frontend/.oxlintrc.json` (157 rules across `react`, `typescript`, `oxc`, `import` including React 19 `rules-of-hooks` & `set-state-in-effect`) and enforced in CI (`npm run lint` with `--deny-warnings` + `npm run typecheck`).
 
-**94 xUnit tests** (**86 unit tests** across 11 suites + **8 Testcontainers integration & concurrency tests** across 3 suites; **0 warnings, 0 errors**):
-- **`StockFlow.IntegrationTests` (8 — real PostgreSQL 16 + RabbitMQ 3.13 via Testcontainers & `WebApplicationFactory<Program>`):**
-  - **`PostgresAndRabbitMqIntegrationTests` (3):** EF Core versioned migrations on real PostgreSQL 16, UNIQUE (`23505`) & FK `Restrict` (`23503`) constraints, `order_number_seq` monotonicity, live `pg_stat_activity` / `max_connections` & RabbitMQ queue diagnostics, real AMQP publish/consume into `EventLogs`, and real `BasicNack` → `stockflow.dlq` routing.
+**102 xUnit tests** (**91 unit tests** across 12 suites + **11 Testcontainers integration & concurrency tests** across 4 suites; **0 warnings, 0 errors**):
+- **`StockFlow.IntegrationTests` (11 — real PostgreSQL 16 + RabbitMQ 3.13 via Testcontainers & `WebApplicationFactory<Program>`):**
+  - **`ObservabilityIntegrationTests` (3):** Kubernetes `/health/live` (zero external checks) vs `/health/ready` (PostgreSQL + RabbitMQ + Redis), end-to-end `X-Correlation-Id` & W3C `X-Trace-Id`/`traceparent` propagation from HTTP requests into PostgreSQL `OutboxMessages`, and RFC 7807 `ProblemDetails` responses for FluentValidation (`400`) and `KeyNotFoundException` (`404`).
+  - **`PostgresAndRabbitMqIntegrationTests` (3):** EF Core versioned migrations (5 versions) on real PostgreSQL 16, UNIQUE (`23505`) & FK `Restrict` (`23503`) constraints, `order_number_seq` monotonicity, live `pg_stat_activity` / `max_connections` & RabbitMQ queue diagnostics, real AMQP publish/consume into `EventLogs`, and real `BasicNack` → `stockflow.dlq` routing.
   - **`HttpPipelineIntegrationTests` (3):** end-to-end HTTP pipeline JWT auth & `[Authorize(Roles = "Admin")]` (`401`/`403`/`200`), multipart image upload magic-bytes validation & static serving, and full checkout lifecycle with `Idempotency-Key` replay (`X-Idempotent-Replayed: true`), `409 Conflict` detection, and payment confirmation.
   - **`ConcurrencyStressIntegrationTests` (2):** 12 parallel checkouts competing for the last single unit in stock (exact 1 × `201` + 11 × `409`, zero oversell) and 15 parallel checkouts competing for 5 units (exact 5 × `201` with unique `order_number_seq` order numbers + 10 × `409`).
+- **`ObservabilityAndValidationTests` (5):** `CorrelationContext` ambient scope & `Activity` `traceparent` capture into `OutboxMessages`, FluentValidation rules across Product/Checkout/Auth/Role/Settings DTOs, advisory lock key determinism, and `EventEnvelope` trace metadata.
 - **`ArchitectureAndScaleTests` (6):** reflection-verified DDD encapsulation (`private set;` on `Product.StockQuantity`/`ReservedQuantity`, `Order.Status`, `User.Role` + invariant factories), `DashboardService` reading directly from `DashboardSnapshot` read model (and SQL aggregates on date filters), `ProductRepository.GetInventoryMetricsAsync`, `RabbitMqRetryPolicy` exponential backoff & header preservation, companion retry queue naming, and resilient cross-process `OutboxSignal` wakeups.
 - **`SecurityHardeningTests` (7):** fail-fast `JwtSecretValidator` (empty, short < 32 bytes, dev placeholder rejected outside `Development`), removal of hardcoded `JwtTokenService` fallback, refresh token reuse detection revoking the full token family without affecting other user sessions, `ImageUploadValidator` binary magic-bytes validation & extension mismatch rejection, `S3ImageStorageService` public URL builder, and idempotent per-user SignalR order lifecycle notifications.
 - **`ConcurrencyAndIdempotencyTests` (5):** `Product.ConcurrencyStamp` token refresh on every mutation, optimistic `ConcurrencyConflictException` on stale stamp, `IdempotencyService` checkout replay without double stock hold, `409 Conflict` on key reuse with different payload, and per-user/endpoint isolation.
@@ -386,7 +393,7 @@ npm run typecheck
 - [x] **Concurrency stress tests:** Added `ConcurrencyStressIntegrationTests` firing 12 parallel checkouts against the last unit in stock and 15 parallel checkouts against 5 units in real PostgreSQL (`FOR UPDATE`), asserting zero overselling and unique sequential order numbers.
 
 ### 5. Observability & Operational Excellence / Observabilidade e Qualidade Operacional
-- [ ] **Distributed tracing & `CorrelationId` (OpenTelemetry + Serilog):** Propagate `TraceId`/`traceparent` and `CorrelationId` from HTTP requests → `OutboxMessages` → RabbitMQ AMQP headers → consumers → structured JSON logs.
-- [ ] **Global exception handling (`IExceptionHandler` + RFC 7807 `ProblemDetails`) & FluentValidation:** Replace repetitive controller `try/catch` blocks with typed domain exceptions (or Result Pattern), centralized `ProblemDetails` responses, and declarative FluentValidation validators.
-- [ ] **Dedicated migration job / advisory lock for multi-replica deploys:** Move `Database.MigrateAsync()` out of concurrent API startup (or guard with a PostgreSQL advisory lock / dedicated init container).
-- [ ] **Kubernetes-style Liveness vs Readiness probes:** Expose `/health/live` (process alive, zero external calls) separately from `/health/ready` (PostgreSQL + RabbitMQ ready) using ASP.NET Core `AddHealthChecks()`.
+- [x] **Distributed tracing & `CorrelationId` (OpenTelemetry + Serilog):** Configured OpenTelemetry tracing (`StockFlowTelemetry.ActivitySourceName`, ASP.NET Core + HttpClient instrumentation, optional OTLP exporter) and Serilog compact JSON logging in both `StockFlow.Api` and `StockFlow.Worker`; `CorrelationIdMiddleware` propagates `X-Correlation-Id` and W3C `traceparent`/`X-Trace-Id` from HTTP → `OutboxMessages` (Migration #5) → RabbitMQ AMQP headers → consumers → structured JSON logs.
+- [x] **Global exception handling (`IExceptionHandler` + RFC 7807 `ProblemDetails`) & FluentValidation:** Added `GlobalExceptionHandler` (`application/problem+json` with `traceId`, `correlationId`, and `errors`) + declarative FluentValidation validators + `ValidationActionFilter`, eliminating repetitive `try/catch` blocks across all API controllers.
+- [x] **Dedicated migration job / advisory lock for multi-replica deploys:** Serialized `DbSeeder.SeedAsync` with a PostgreSQL session advisory lock (`pg_advisory_lock(782654321)`) and added `Database:RunMigrationsOnStartup` + `--migrate-only` CLI mode for isolated Kubernetes init containers / migration jobs.
+- [x] **Kubernetes-style Liveness vs Readiness probes:** Exposed `GET /health/live` (process alive, zero external calls) and `GET /health/ready` (PostgreSQL + RabbitMQ + Redis readiness via ASP.NET Core `AddHealthChecks()`, exempt from rate limiting, wired into `docker-compose.yml`).

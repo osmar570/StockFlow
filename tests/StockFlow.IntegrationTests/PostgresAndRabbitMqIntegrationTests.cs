@@ -29,12 +29,13 @@ public class PostgresAndRabbitMqIntegrationTests
         using var scope = _fixture.Factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-        // 1. Verify all 4 versioned migrations applied on PostgreSQL 16
+        // 1. Verify all 5 versioned migrations applied on PostgreSQL 16
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
         Assert.Contains(applied, m => m.Contains("InitialCreate", StringComparison.Ordinal));
         Assert.Contains(applied, m => m.Contains("AddEcommerceCheckoutImagesAndSettings", StringComparison.Ordinal));
         Assert.Contains(applied, m => m.Contains("AddConcurrencySequenceAndIdempotency", StringComparison.Ordinal));
         Assert.Contains(applied, m => m.Contains("AddRefreshTokenFamily", StringComparison.Ordinal));
+        Assert.Contains(applied, m => m.Contains("AddOutboxTracingColumns", StringComparison.Ordinal));
 
         // 2. Verify PostgreSQL UNIQUE constraint on Products.Sku (SQLSTATE 23505)
         var duplicateSku = $"UNIQ-{Guid.NewGuid():N}"[..16];
@@ -87,8 +88,8 @@ public class PostgresAndRabbitMqIntegrationTests
         Assert.Equal("PostgreSQL", report.Database.Provider);
         Assert.True(report.Database.MaxConnections > 0);
         Assert.True(report.Database.ActiveConnections >= 1);
-        Assert.True(report.Database.AppliedMigrationsCount >= 4);
-        Assert.Contains("AddRefreshTokenFamily", report.Database.LatestMigration ?? string.Empty, StringComparison.Ordinal);
+        Assert.True(report.Database.AppliedMigrationsCount >= 5);
+        Assert.Contains("AddOutboxTracingColumns", report.Database.LatestMigration ?? string.Empty, StringComparison.Ordinal);
 
         Assert.True(report.Messaging.Connected);
         Assert.Contains(report.Messaging.Queues, q => q.Name == RabbitMqQueues.Audit && q.ConsumerCount >= 1);

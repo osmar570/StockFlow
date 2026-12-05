@@ -98,7 +98,7 @@ public static class RabbitMqRetryPolicy
     }
 }
 
-/// <summary>Transactional Outbox record guaranteeing reliable at-least-once publishing to RabbitMQ.</summary>
+/// <summary>Transactional Outbox record guaranteeing reliable at-least-once publishing with distributed trace propagation.</summary>
 public class OutboxMessage
 {
     public Guid Id { get; set; } = Guid.NewGuid();
@@ -106,6 +106,8 @@ public class OutboxMessage
     public string EventType { get; set; } = string.Empty;
     public string RoutingKey { get; set; } = string.Empty;
     public string Payload { get; set; } = string.Empty;
+    public string? CorrelationId { get; set; }
+    public string? TraceParent { get; set; }
     public DateTime OccurredAt { get; set; }
     public DateTime? ProcessedAt { get; set; }
     public string? Error { get; set; }

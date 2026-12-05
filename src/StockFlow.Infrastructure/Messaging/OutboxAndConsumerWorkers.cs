@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
@@ -7,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using StockFlow.Application;
 using StockFlow.Application.Events;
 
 namespace StockFlow.Infrastructure.Messaging;
@@ -115,7 +117,15 @@ public sealed class OutboxPublisherWorker : BackgroundService
 
         foreach (var msg in pending)
         {
-            var envelope = new EventEnvelope(msg.EventId, msg.EventType, msg.RoutingKey, msg.Payload, msg.OccurredAt);
+            var envelope = new EventEnvelope(
+                msg.EventId,
+                msg.EventType,
+                msg.RoutingKey,
+                msg.Payload,
+                msg.OccurredAt,
+                msg.CorrelationId,
+                msg.TraceParent);
+            using var correlationScope = CorrelationContext.BeginScope(msg.CorrelationId);
             try
             {
                 if (_settings.Enabled)
@@ -231,6 +241,29 @@ public sealed class RabbitMqConsumerWorker : BackgroundService
         consumer.Received += async (_, ea) =>
         {
             var routingKey = RabbitMqRetryPolicy.ResolveOriginalRoutingKey(ea.RoutingKey, ea.BasicProperties?.Headers);
+            var correlationId = ExtractHeaderString(ea.BasicProperties?.Headers, StockFlowTelemetry.CorrelationIdHeader)
+                ?? ea.BasicProperties?.CorrelationId;
+            var traceParent = ExtractHeaderString(ea.BasicProperties?.Headers, StockFlowTelemetry.TraceParentHeader);
+
+            ActivityContext.TryParse(traceParent, null, out var parentContext);
+            using var activity = parentContext != default
+                ? StockFlowTelemetry.Source.StartActivity($"rabbitmq.consume {queueName}", ActivityKind.Consumer, parentContext)
+                : StockFlowTelemetry.Source.StartActivity($"rabbitmq.consume {queueName}", ActivityKind.Consumer);
+
+            activity?.SetTag("messaging.system", "rabbitmq");
+            activity?.SetTag("messaging.destination.name", queueName);
+            activity?.SetTag("messaging.rabbitmq.destination.routing_key", routingKey);
+            if (!string.IsNullOrWhiteSpace(correlationId))
+                activity?.SetTag("stockflow.correlation_id", correlationId);
+
+            using var correlationScope = CorrelationContext.BeginScope(correlationId);
+            using var logScope = _logger.BeginScope(new Dictionary<string, object?>
+            {
+                ["CorrelationId"] = correlationId ?? activity?.TraceId.ToString(),
+                ["TraceId"] = activity?.TraceId.ToString(),
+                ["Queue"] = queueName
+            });
+
             try
             {
                 var payload = Encoding.UTF8.GetString(ea.Body.ToArray());
@@ -240,7 +273,7 @@ public sealed class RabbitMqConsumerWorker : BackgroundService
                 var eventType = ea.BasicProperties?.Type ?? routingKey;
                 var occurredAt = ExtractOccurredAt(ea);
 
-                var envelope = new EventEnvelope(eventId, eventType, routingKey, payload, occurredAt);
+                var envelope = new EventEnvelope(eventId, eventType, routingKey, payload, occurredAt, correlationId, activity?.Id ?? traceParent);
 
                 using var scope = _scopeFactory.CreateScope();
                 var processor = scope.ServiceProvider.GetRequiredService<EventProcessingService>();
@@ -302,6 +335,8 @@ public sealed class RabbitMqConsumerWorker : BackgroundService
         props.ContentType = ea.BasicProperties?.ContentType ?? "application/json";
         props.MessageId = ea.BasicProperties?.MessageId ?? Guid.NewGuid().ToString();
         props.Type = ea.BasicProperties?.Type ?? originalRoutingKey;
+        if (!string.IsNullOrWhiteSpace(ea.BasicProperties?.CorrelationId))
+            props.CorrelationId = ea.BasicProperties.CorrelationId;
         if (ea.BasicProperties is not null)
             props.Timestamp = ea.BasicProperties.Timestamp;
         props.Expiration = delayMs.ToString(CultureInfo.InvariantCulture);
@@ -322,6 +357,20 @@ public sealed class RabbitMqConsumerWorker : BackgroundService
             mandatory: false,
             basicProperties: props,
             body: ea.Body);
+    }
+
+    private static string? ExtractHeaderString(IDictionary<string, object>? headers, string key)
+    {
+        if (headers is null || !headers.TryGetValue(key, out var raw) || raw is null)
+            return null;
+
+        var value = raw switch
+        {
+            byte[] bytes => Encoding.UTF8.GetString(bytes),
+            string s => s,
+            _ => raw.ToString()
+        };
+        return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
     private static DateTime ExtractOccurredAt(BasicDeliverEventArgs ea)

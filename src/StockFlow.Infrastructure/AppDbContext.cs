@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Design;
+using StockFlow.Application;
 using StockFlow.Domain.Entities;
 using StockFlow.Domain.Events;
 using StockFlow.Infrastructure.Messaging;
@@ -32,6 +34,9 @@ public class AppDbContext : DbContext
             .Select(e => e.Entity)
             .ToList();
 
+        var correlationId = CorrelationContext.Current ?? Activity.Current?.TraceId.ToString();
+        var traceParent = Activity.Current?.Id;
+
         var count = 0;
         foreach (var aggregate in aggregates)
         {
@@ -43,6 +48,8 @@ public class AppDbContext : DbContext
                     EventType = evt.EventType,
                     RoutingKey = evt.RoutingKey,
                     Payload = JsonSerializer.Serialize(evt, evt.GetType()),
+                    CorrelationId = correlationId,
+                    TraceParent = traceParent,
                     OccurredAt = evt.OccurredAt
                 });
                 count++;
@@ -146,6 +153,8 @@ public class AppDbContext : DbContext
             e.Property(m => m.EventType).HasMaxLength(100).IsRequired();
             e.Property(m => m.RoutingKey).HasMaxLength(100).IsRequired();
             e.Property(m => m.Payload).IsRequired();
+            e.Property(m => m.CorrelationId).HasMaxLength(100);
+            e.Property(m => m.TraceParent).HasMaxLength(128);
             e.Property(m => m.Error).HasMaxLength(500);
         });
 

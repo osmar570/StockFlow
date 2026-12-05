@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
+using StockFlow.Application;
 using StockFlow.Application.Events;
 
 namespace StockFlow.Infrastructure.Messaging;
@@ -226,6 +228,21 @@ public sealed class RabbitMqEventBus : IEventBus, IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        ActivityContext.TryParse(envelope.TraceParent, null, out var parentContext);
+        using var activity = parentContext != default
+            ? StockFlowTelemetry.Source.StartActivity($"rabbitmq.publish {envelope.RoutingKey}", ActivityKind.Producer, parentContext)
+            : StockFlowTelemetry.Source.StartActivity($"rabbitmq.publish {envelope.RoutingKey}", ActivityKind.Producer);
+
+        var correlationId = envelope.CorrelationId ?? CorrelationContext.Current ?? activity?.TraceId.ToString();
+        var activeTraceParent = activity?.Id ?? envelope.TraceParent;
+
+        activity?.SetTag("messaging.system", "rabbitmq");
+        activity?.SetTag("messaging.destination.name", _provider.Settings.Exchange);
+        activity?.SetTag("messaging.rabbitmq.destination.routing_key", envelope.RoutingKey);
+        activity?.SetTag("messaging.message.id", envelope.EventId.ToString());
+        if (!string.IsNullOrWhiteSpace(correlationId))
+            activity?.SetTag("stockflow.correlation_id", correlationId);
+
         await _poolGate.WaitAsync(ct);
         IModel? channel = null;
         var healthy = false;
@@ -239,6 +256,8 @@ public sealed class RabbitMqEventBus : IEventBus, IDisposable
             props.ContentType = "application/json";
             props.MessageId = envelope.EventId.ToString();
             props.Type = envelope.EventType;
+            if (!string.IsNullOrWhiteSpace(correlationId))
+                props.CorrelationId = correlationId;
             props.Timestamp = new AmqpTimestamp(new DateTimeOffset(envelope.OccurredAt).ToUnixTimeSeconds());
             props.Headers = new Dictionary<string, object>
             {
@@ -246,6 +265,10 @@ public sealed class RabbitMqEventBus : IEventBus, IDisposable
                 [RabbitMqRetryPolicy.OriginalRoutingKeyHeader] = envelope.RoutingKey,
                 ["occurred-at"] = envelope.OccurredAt.ToString("O")
             };
+            if (!string.IsNullOrWhiteSpace(correlationId))
+                props.Headers[StockFlowTelemetry.CorrelationIdHeader] = correlationId;
+            if (!string.IsNullOrWhiteSpace(activeTraceParent))
+                props.Headers[StockFlowTelemetry.TraceParentHeader] = activeTraceParent;
 
             var body = Encoding.UTF8.GetBytes(envelope.Payload);
 

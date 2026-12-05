@@ -2,7 +2,6 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using StockFlow.Application;
-using StockFlow.Domain.Entities;
 
 namespace StockFlow.Api.Controllers;
 
@@ -42,26 +41,19 @@ public class CheckoutController : ControllerBase
         [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey = null,
         CancellationToken ct = default)
     {
-        try
-        {
-            var userId = GetUserId();
-            var exec = await _idempotency.ExecuteAsync(
-                idempotencyKey,
-                userId,
-                "POST:/api/checkout/initiate",
-                request,
-                async token => (StatusCodes.Status201Created, await _checkout.InitiateCheckoutAsync(userId, request, token)),
-                ct);
+        var userId = GetUserId();
+        var exec = await _idempotency.ExecuteAsync(
+            idempotencyKey,
+            userId,
+            "POST:/api/checkout/initiate",
+            request,
+            async token => (StatusCodes.Status201Created, await _checkout.InitiateCheckoutAsync(userId, request, token)),
+            ct);
 
-            if (exec.Replayed)
-                Response.Headers["X-Idempotent-Replayed"] = "true";
+        if (exec.Replayed)
+            Response.Headers["X-Idempotent-Replayed"] = "true";
 
-            return StatusCode(exec.StatusCode, exec.Data);
-        }
-        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
-        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        return StatusCode(exec.StatusCode, exec.Data);
     }
 
     /// <summary>Placeholder payment gateway confirmation: deducts reserved stock and fires all purchase events (supports Idempotency-Key header).</summary>
@@ -72,43 +64,26 @@ public class CheckoutController : ControllerBase
         [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey = null,
         CancellationToken ct = default)
     {
-        try
-        {
-            var userId = GetUserId();
-            var isAdmin = IsAdmin();
-            var exec = await _idempotency.ExecuteAsync(
-                idempotencyKey,
-                userId,
-                $"POST:/api/checkout/{orderId}/confirm-payment",
-                request,
-                async token => (StatusCodes.Status200OK, await _checkout.ConfirmPaymentAsync(orderId, userId, isAdmin, request, token)),
-                ct);
+        var userId = GetUserId();
+        var isAdmin = IsAdmin();
+        var exec = await _idempotency.ExecuteAsync(
+            idempotencyKey,
+            userId,
+            $"POST:/api/checkout/{orderId}/confirm-payment",
+            request,
+            async token => (StatusCodes.Status200OK, await _checkout.ConfirmPaymentAsync(orderId, userId, isAdmin, request, token)),
+            ct);
 
-            if (exec.Replayed)
-                Response.Headers["X-Idempotent-Replayed"] = "true";
+        if (exec.Replayed)
+            Response.Headers["X-Idempotent-Replayed"] = "true";
 
-            return StatusCode(exec.StatusCode, exec.Data);
-        }
-        catch (UnauthorizedAccessException) { return Forbid(); }
-        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
-        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        return StatusCode(exec.StatusCode, exec.Data);
     }
 
     /// <summary>Cancels a checkout awaiting payment and releases the held stock immediately.</summary>
     [HttpPost("{orderId:guid}/cancel")]
     public async Task<ActionResult<OrderDto>> CancelCheckout(Guid orderId, CancellationToken ct = default)
-    {
-        try
-        {
-            return Ok(await _checkout.CancelCheckoutAsync(orderId, GetUserId(), IsAdmin(), ct));
-        }
-        catch (UnauthorizedAccessException) { return Forbid(); }
-        catch (ConcurrencyConflictException ex) { return Conflict(new { message = ex.Message }); }
-        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-    }
+        => Ok(await _checkout.CancelCheckoutAsync(orderId, GetUserId(), IsAdmin(), ct));
 
     [HttpGet("my-orders")]
     public async Task<ActionResult<PagedResult<OrderDto>>> MyOrders(
@@ -137,14 +112,8 @@ public class UsersController : ControllerBase
         [FromBody] UpdateUserRoleRequest request,
         CancellationToken ct = default)
     {
-        try
-        {
-            var actor = User.Identity?.Name ?? User.FindFirstValue("unique_name") ?? "admin";
-            return Ok(await _users.UpdateRoleAsync(id, request.Role, actor, ct));
-        }
-        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
-        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        var actor = User.Identity?.Name ?? User.FindFirstValue("unique_name") ?? "admin";
+        return Ok(await _users.UpdateRoleAsync(id, request.Role, actor, ct));
     }
 }
 
@@ -165,11 +134,5 @@ public class SettingsController : ControllerBase
     public async Task<ActionResult<CheckoutSettingsDto>> UpdateCheckout(
         [FromBody] UpdateCheckoutSettingsRequest request,
         CancellationToken ct = default)
-    {
-        try
-        {
-            return Ok(await _checkout.UpdateTimeoutAsync(request.ReservationTimeoutMinutes, ct));
-        }
-        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
-    }
+        => Ok(await _checkout.UpdateTimeoutAsync(request.ReservationTimeoutMinutes, ct));
 }

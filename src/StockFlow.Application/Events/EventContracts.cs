@@ -5,13 +5,15 @@ using StockFlow.Domain.Events;
 
 namespace StockFlow.Application.Events;
 
-/// <summary>Serialized transport envelope published to and consumed from RabbitMQ.</summary>
+/// <summary>Serialized transport envelope published to and consumed from RabbitMQ with tracing metadata.</summary>
 public sealed record EventEnvelope(
     Guid EventId,
     string EventType,
     string RoutingKey,
     string Payload,
-    DateTime OccurredAt);
+    DateTime OccurredAt,
+    string? CorrelationId = null,
+    string? TraceParent = null);
 
 /// <summary>Abstraction for publishing domain event envelopes to the message broker.</summary>
 public interface IEventBus

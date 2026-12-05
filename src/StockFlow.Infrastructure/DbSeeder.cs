@@ -5,9 +5,12 @@ using StockFlow.Infrastructure.Messaging;
 
 namespace StockFlow.Infrastructure;
 
-/// <summary>Applies EF Core migrations and seeds generic sample data on first run.</summary>
+/// <summary>Applies EF Core migrations under a PostgreSQL advisory lock and seeds generic sample data on first run.</summary>
 public static class DbSeeder
 {
+    /// <summary>Deterministic 64-bit PostgreSQL advisory lock key serializing concurrent multi-replica migrations.</summary>
+    public const long MigrationAdvisoryLockKey = 782_654_321L;
+
     public static async Task SeedAsync(
         AppDbContext db,
         IPasswordHasher hasher,
@@ -15,10 +18,43 @@ public static class DbSeeder
         OutboxSignal? outboxSignal = null,
         int defaultCheckoutTimeoutMinutes = 60)
     {
-        if (db.Database.IsRelational())
-            await db.Database.MigrateAsync();
-        else
+        if (!db.Database.IsRelational())
+        {
             await db.Database.EnsureCreatedAsync();
+            await SeedEntitiesAsync(db, hasher, demoUser, outboxSignal, defaultCheckoutTimeoutMinutes);
+            return;
+        }
+
+        // Open a dedicated connection session so pg_advisory_lock remains held across MigrateAsync + seed
+        await db.Database.OpenConnectionAsync();
+        var lockAcquired = false;
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync($"SELECT pg_advisory_lock({MigrationAdvisoryLockKey});");
+            lockAcquired = true;
+
+            await db.Database.MigrateAsync();
+            await SeedEntitiesAsync(db, hasher, demoUser, outboxSignal, defaultCheckoutTimeoutMinutes);
+        }
+        finally
+        {
+            if (lockAcquired)
+            {
+                try { await db.Database.ExecuteSqlRawAsync($"SELECT pg_advisory_unlock({MigrationAdvisoryLockKey});"); }
+                catch { /* session close also releases session-level advisory locks */ }
+            }
+
+            await db.Database.CloseConnectionAsync();
+        }
+    }
+
+    private static async Task SeedEntitiesAsync(
+        AppDbContext db,
+        IPasswordHasher hasher,
+        DemoUserSettings? demoUser,
+        OutboxSignal? outboxSignal,
+        int defaultCheckoutTimeoutMinutes)
+    {
 
         var eventsStaged = false;
 
