@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using StockFlow.Application;
 using StockFlow.Domain.Entities;
 
@@ -16,6 +17,7 @@ public class AuthController : ControllerBase
     /// <summary>Authenticates against the PostgreSQL Users table and returns a JWT + Refresh Token.</summary>
     [HttpPost("login")]
     [AllowAnonymous]
+    [EnableRateLimiting(RateLimitPolicies.Auth)]
     public async Task<ActionResult<AuthResponse>> Login([FromBody] LoginRequest request, CancellationToken ct = default)
     {
         var result = await _auth.LoginAsync(request, ct);
@@ -25,6 +27,7 @@ public class AuthController : ControllerBase
     /// <summary>Registers a new standard user account and returns a JWT + Refresh Token.</summary>
     [HttpPost("register")]
     [AllowAnonymous]
+    [EnableRateLimiting(RateLimitPolicies.Auth)]
     public async Task<ActionResult<AuthResponse>> Register([FromBody] RegisterRequest request, CancellationToken ct = default)
     {
         try
@@ -39,6 +42,7 @@ public class AuthController : ControllerBase
     /// <summary>Rotates a valid refresh token and issues a new JWT + Refresh Token pair.</summary>
     [HttpPost("refresh")]
     [AllowAnonymous]
+    [EnableRateLimiting(RateLimitPolicies.Auth)]
     public async Task<ActionResult<AuthResponse>> Refresh([FromBody] RefreshTokenRequest request, CancellationToken ct = default)
     {
         var result = await _auth.RefreshAsync(request, ct);
@@ -127,18 +131,13 @@ public class CategoriesController : ControllerBase
 [Authorize]
 public class ProductsController : ControllerBase
 {
-    private static readonly HashSet<string> AllowedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".jpg", ".jpeg", ".png", ".webp", ".gif"
-    };
-
     private readonly ProductService _service;
-    private readonly IWebHostEnvironment _env;
+    private readonly IImageStorageService _imageStorage;
 
-    public ProductsController(ProductService service, IWebHostEnvironment env)
+    public ProductsController(ProductService service, IImageStorageService imageStorage)
     {
         _service = service;
-        _env = env;
+        _imageStorage = imageStorage;
     }
 
     [HttpGet]
@@ -163,26 +162,35 @@ public class ProductsController : ControllerBase
 
     [HttpPost("upload-image")]
     [Authorize(Roles = "Admin")]
-    [RequestSizeLimit(5 * 1024 * 1024)]
+    [RequestSizeLimit(ImageUploadValidator.MaxImageSizeBytes)]
     public async Task<ActionResult<object>> UploadImage(IFormFile? file, CancellationToken ct = default)
     {
         if (file is null || file.Length == 0)
             return BadRequest(new { message = "Please select an image file to upload." });
 
-        var ext = Path.GetExtension(file.FileName);
-        if (string.IsNullOrWhiteSpace(ext) || !AllowedImageExtensions.Contains(ext))
-            return BadRequest(new { message = "Unsupported image format. Use JPG, PNG, WEBP or GIF." });
+        if (file.Length > ImageUploadValidator.MaxImageSizeBytes)
+            return BadRequest(new { message = "Image exceeds the maximum allowed size of 5 MB." });
 
-        var uploadsDir = Path.Combine(_env.ContentRootPath, "uploads");
-        Directory.CreateDirectory(uploadsDir);
+        await using var buffer = new MemoryStream((int)Math.Min(file.Length, ImageUploadValidator.MaxImageSizeBytes));
+        await file.CopyToAsync(buffer, ct);
 
-        var fileName = $"{Guid.NewGuid():N}{ext.ToLowerInvariant()}";
-        var fullPath = Path.Combine(uploadsDir, fileName);
+        ImageValidationResult validated;
+        try
+        {
+            var raw = buffer.GetBuffer();
+            var headerLen = (int)Math.Min(buffer.Length, ImageUploadValidator.HeaderBytesRequired);
+            validated = ImageUploadValidator.Validate(file.FileName, buffer.Length, raw.AsSpan(0, headerLen));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
 
-        await using var stream = System.IO.File.Create(fullPath);
-        await file.CopyToAsync(stream, ct);
+        buffer.Position = 0;
+        var fileName = $"{Guid.NewGuid():N}{validated.NormalizedExtension}";
+        var imageUrl = await _imageStorage.UploadAsync(buffer, fileName, validated.ContentType, ct);
 
-        return Ok(new { imageUrl = $"/uploads/{fileName}" });
+        return Ok(new { imageUrl, contentType = validated.ContentType });
     }
 
     [HttpPost]

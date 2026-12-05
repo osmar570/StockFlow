@@ -193,9 +193,17 @@ public class TodoFeaturesTests : IDisposable
             return Task.CompletedTask;
         }
 
+        public List<(Guid UserId, UserOrderNotificationDto Notification)> UserOrderNotifications { get; } = new();
+
         public Task BroadcastDashboardUpdatedAsync(CancellationToken ct = default)
         {
             DashboardUpdates++;
+            return Task.CompletedTask;
+        }
+
+        public Task NotifyUserOrderUpdatedAsync(Guid userId, UserOrderNotificationDto notification, CancellationToken ct = default)
+        {
+            UserOrderNotifications.Add((userId, notification));
             return Task.CompletedTask;
         }
     }

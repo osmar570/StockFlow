@@ -126,8 +126,10 @@ public class AppDbContext : DbContext
         {
             e.HasKey(t => t.Id);
             e.HasIndex(t => t.Token).IsUnique();
+            e.HasIndex(t => t.FamilyId);
             e.Property(t => t.Token).HasMaxLength(200).IsRequired();
             e.Property(t => t.ReplacedByToken).HasMaxLength(200);
+            e.Property(t => t.RevocationReason).HasMaxLength(200);
             e.HasOne(t => t.User)
                 .WithMany(u => u.RefreshTokens)
                 .HasForeignKey(t => t.UserId)

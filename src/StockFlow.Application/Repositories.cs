@@ -24,6 +24,7 @@ public interface IUserRepository
     Task AddAsync(User user, CancellationToken ct = default);
     Task UpdateAsync(User user, CancellationToken ct = default);
     Task<RefreshToken?> GetRefreshTokenAsync(string token, CancellationToken ct = default);
+    Task<List<RefreshToken>> ListActiveRefreshTokensByFamilyAsync(Guid familyId, CancellationToken ct = default);
     Task AddRefreshTokenAsync(RefreshToken refreshToken, CancellationToken ct = default);
     Task UpdateRefreshTokenAsync(RefreshToken refreshToken, CancellationToken ct = default);
 }

@@ -170,15 +170,20 @@ export default function StorePage({
     }
   }, [activeTab, isAuthenticated, loadCatalog, loadMyOrders]);
 
-  // Invalidate frontend product cache automatically when RabbitMQ->SignalR notifies of stock/product changes
+  // Invalidate frontend product cache automatically when SignalR notifies of stock/order changes
   useEffect(() => {
-    const unsubDash = realtime.onDashboardUpdated(() => {
+    const refreshFromRealtime = () => {
       invalidateProductCache();
       setCacheStats(getProductCacheStats());
       if (activeTab === 'catalog' && !selectedProduct) void loadCatalog(true);
       if (activeTab === 'orders') void loadMyOrders();
-    });
-    return () => unsubDash();
+    };
+    const unsubDash = realtime.onDashboardUpdated(refreshFromRealtime);
+    const unsubOrder = realtime.onOrderUpdated(refreshFromRealtime);
+    return () => {
+      unsubDash();
+      unsubOrder();
+    };
   }, [activeTab, selectedProduct, loadCatalog, loadMyOrders]);
 
   async function openProductDetail(productId: string, forceRefresh = false) {

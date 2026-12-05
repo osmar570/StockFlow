@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using StockFlow.Application;
 using StockFlow.Application.Events;
 using StockFlow.Infrastructure.Messaging;
+using StockFlow.Infrastructure.Storage;
 
 namespace StockFlow.Infrastructure;
 
@@ -15,6 +16,17 @@ public static class DependencyInjection
         services.Configure<JwtSettings>(config.GetSection("Jwt"));
         services.Configure<DemoUserSettings>(config.GetSection("DemoUser"));
         services.Configure<RabbitMqSettings>(config.GetSection("RabbitMq"));
+        services.Configure<StorageSettings>(config.GetSection("Storage"));
+
+        var storageProvider = config.GetSection("Storage")["Provider"] ?? "Local";
+        if (string.Equals(storageProvider, "S3", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<IImageStorageService, S3ImageStorageService>();
+        }
+        else
+        {
+            services.AddSingleton<IImageStorageService, LocalImageStorageService>();
+        }
 
         var checkoutOptions = config.GetSection("Checkout").Get<CheckoutOptions>() ?? new CheckoutOptions();
         services.AddSingleton(checkoutOptions);

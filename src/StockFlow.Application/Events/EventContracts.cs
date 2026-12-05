@@ -26,12 +26,21 @@ public interface IBrokerHealthChecker
     bool IsHealthy();
 }
 
-/// <summary>Pushes real-time updates (e.g., via SignalR WebSockets) to connected frontend clients.</summary>
+/// <summary>Scoped real-time notification pushed exclusively to an order's owning user.</summary>
+public sealed record UserOrderNotificationDto(
+    Guid OrderId,
+    string OrderNumber,
+    string EventType,
+    string Summary,
+    DateTime OccurredAt);
+
+/// <summary>Pushes real-time updates (e.g., via SignalR WebSockets) to segmented role/user groups.</summary>
 public interface IRealtimeNotifier
 {
     Task BroadcastEventAsync(EventLogDto eventLog, CancellationToken ct = default);
     Task BroadcastAlertAsync(StockAlertDto alert, CancellationToken ct = default);
     Task BroadcastDashboardUpdatedAsync(CancellationToken ct = default);
+    Task NotifyUserOrderUpdatedAsync(Guid userId, UserOrderNotificationDto notification, CancellationToken ct = default);
 }
 
 /// <summary>Default no-op notifier used in unit tests or when no real-time transport is registered.</summary>
@@ -41,6 +50,7 @@ public sealed class NullRealtimeNotifier : IRealtimeNotifier
     public Task BroadcastEventAsync(EventLogDto eventLog, CancellationToken ct = default) => Task.CompletedTask;
     public Task BroadcastAlertAsync(StockAlertDto alert, CancellationToken ct = default) => Task.CompletedTask;
     public Task BroadcastDashboardUpdatedAsync(CancellationToken ct = default) => Task.CompletedTask;
+    public Task NotifyUserOrderUpdatedAsync(Guid userId, UserOrderNotificationDto notification, CancellationToken ct = default) => Task.CompletedTask;
 }
 
 /// <summary>Central application handlers invoked by RabbitMQ consumers (or in-process fallback).</summary>
@@ -79,8 +89,15 @@ public class EventProcessingService
 
     public async Task HandleAuditAsync(EventEnvelope envelope, string queueName, CancellationToken ct = default)
     {
+        var log = await RecordAuditIfNewAsync(envelope, queueName, ct);
+        if (log is not null)
+            await _notifier.BroadcastEventAsync(EventLogDto.From(log), ct);
+    }
+
+    private async Task<EventLog?> RecordAuditIfNewAsync(EventEnvelope envelope, string queueName, CancellationToken ct)
+    {
         if (await _eventLogs.ExistsAsync(envelope.EventId, queueName, ct))
-            return;
+            return null;
 
         var log = new EventLog
         {
@@ -96,8 +113,7 @@ public class EventProcessingService
 
         await _eventLogs.AddAsync(log, ct);
         await _uow.SaveChangesAsync(ct);
-
-        await _notifier.BroadcastEventAsync(EventLogDto.From(log), ct);
+        return log;
     }
 
     public async Task HandleStockAlertAsync(EventEnvelope envelope, CancellationToken ct = default)
@@ -225,9 +241,72 @@ public class EventProcessingService
         await _notifier.BroadcastDashboardUpdatedAsync(ct);
     }
 
-    public Task HandleOrderLifecycleAsync(EventEnvelope envelope, string queueName, CancellationToken ct = default)
+    public async Task HandleOrderLifecycleAsync(EventEnvelope envelope, string queueName, CancellationToken ct = default)
     {
-        return HandleAuditAsync(envelope, queueName, ct);
+        var log = await RecordAuditIfNewAsync(envelope, queueName, ct);
+        if (log is null)
+            return;
+
+        await _notifier.BroadcastEventAsync(EventLogDto.From(log), ct);
+
+        var target = await ResolveOrderNotificationTargetAsync(envelope, ct);
+        if (target is { UserId: var userId, OrderId: var orderId, OrderNumber: var orderNumber } && userId != Guid.Empty)
+        {
+            await _notifier.NotifyUserOrderUpdatedAsync(
+                userId,
+                new UserOrderNotificationDto(orderId, orderNumber, envelope.EventType, log.Summary, envelope.OccurredAt),
+                ct);
+        }
+    }
+
+    private async Task<(Guid UserId, Guid OrderId, string OrderNumber)?> ResolveOrderNotificationTargetAsync(
+        EventEnvelope envelope, CancellationToken ct)
+    {
+        try
+        {
+            switch (envelope.RoutingKey)
+            {
+                case "checkout.initiated":
+                    if (Deserialize<CheckoutInitiatedEvent>(envelope.Payload) is { } ci)
+                        return (ci.UserId, ci.OrderId, ci.OrderNumber);
+                    break;
+                case "payment.confirmed":
+                    if (Deserialize<PaymentConfirmedEvent>(envelope.Payload) is { } pc)
+                        return (pc.UserId, pc.OrderId, pc.OrderNumber);
+                    break;
+                case "checkout.expired":
+                    if (Deserialize<CheckoutExpiredEvent>(envelope.Payload) is { } ce)
+                        return (ce.UserId, ce.OrderId, ce.OrderNumber);
+                    break;
+                case "order.created":
+                    if (Deserialize<OrderCreatedEvent>(envelope.Payload) is { } oc)
+                    {
+                        var order = await _orders.GetByIdAsync(oc.OrderId, ct);
+                        if (order?.UserId is { } uid) return (uid, oc.OrderId, oc.OrderNumber);
+                    }
+                    break;
+                case "order.completed":
+                    if (Deserialize<OrderCompletedEvent>(envelope.Payload) is { } oco)
+                    {
+                        var order = await _orders.GetByIdAsync(oco.OrderId, ct);
+                        if (order?.UserId is { } uid) return (uid, oco.OrderId, oco.OrderNumber);
+                    }
+                    break;
+                case "order.cancelled":
+                    if (Deserialize<OrderCancelledEvent>(envelope.Payload) is { } oca)
+                    {
+                        var order = await _orders.GetByIdAsync(oca.OrderId, ct);
+                        if (order?.UserId is { } uid) return (uid, oca.OrderId, oca.OrderNumber);
+                    }
+                    break;
+            }
+        }
+        catch
+        {
+            // Ignore malformed payloads for notification enrichment
+        }
+
+        return null;
     }
 
     private static string BuildSummary(EventEnvelope envelope)

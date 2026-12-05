@@ -2,6 +2,7 @@ using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using StockFlow.Application;
@@ -51,9 +52,7 @@ public class JwtTokenService : ITokenService
     public (string Token, DateTime ExpiresAt) CreateAccessToken(User user)
     {
         var expiresAt = DateTime.UtcNow.AddMinutes(Math.Max(5, _settings.ExpiresMinutes));
-        var secret = string.IsNullOrEmpty(_settings.Secret)
-            ? "dev-only-secret-change-me-in-production-0123456789abcdef"
-            : _settings.Secret;
+        var secret = JwtSecretValidator.Validate(_settings, isDevelopment: true);
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
         var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
 
@@ -94,19 +93,22 @@ public class AuthService : IAuthService
     private readonly ITokenService _tokens;
     private readonly IUnitOfWork _uow;
     private readonly JwtSettings _jwtSettings;
+    private readonly ILogger<AuthService>? _logger;
 
     public AuthService(
         IUserRepository users,
         IPasswordHasher hasher,
         ITokenService tokens,
         IUnitOfWork uow,
-        IOptions<JwtSettings> jwtSettings)
+        IOptions<JwtSettings> jwtSettings,
+        ILogger<AuthService>? logger = null)
     {
         _users = users;
         _hasher = hasher;
         _tokens = tokens;
         _uow = uow;
         _jwtSettings = jwtSettings.Value;
+        _logger = logger;
     }
 
     public async Task<AuthResponse?> LoginAsync(LoginRequest request, CancellationToken ct = default)
@@ -162,11 +164,42 @@ public class AuthService : IAuthService
             return null;
 
         var existing = await _users.GetRefreshTokenAsync(request.RefreshToken.Trim(), ct);
-        if (existing is null || !existing.IsActive || existing.User is null || !existing.User.IsActive)
+        if (existing is null)
+            return null;
+
+        // Reuse detection: presenting an already-revoked refresh token indicates possible token theft.
+        // Revoke the entire active token family so neither the attacker nor the compromised session can continue.
+        if (existing.IsRevoked)
+        {
+            var activeFamilyTokens = await _users.ListActiveRefreshTokensByFamilyAsync(existing.FamilyId, ct);
+            if (activeFamilyTokens.Count > 0)
+            {
+                foreach (var activeToken in activeFamilyTokens)
+                {
+                    activeToken.Revoke(reason: "Refresh token reuse detected");
+                    await _users.UpdateRefreshTokenAsync(activeToken, ct);
+                }
+
+                await _uow.SaveChangesAsync(ct);
+
+                if (_logger is not null && _logger.IsEnabled(LogLevel.Warning))
+                {
+                    _logger.LogWarning(
+                        "Refresh token reuse detected for user {UserId} (family {FamilyId}). Revoked {Count} active token(s).",
+                        existing.UserId,
+                        existing.FamilyId,
+                        activeFamilyTokens.Count);
+                }
+            }
+
+            return null;
+        }
+
+        if (existing.IsExpired || existing.User is null || !existing.User.IsActive)
             return null;
 
         var newRefreshValue = _tokens.GenerateRefreshToken();
-        existing.Revoke(replacedByToken: newRefreshValue);
+        existing.Revoke(replacedByToken: newRefreshValue, reason: "Rotated");
         await _users.UpdateRefreshTokenAsync(existing, ct);
 
         var (accessToken, accessExpiresAt) = _tokens.CreateAccessToken(existing.User);
@@ -175,6 +208,7 @@ public class AuthService : IAuthService
         await _users.AddRefreshTokenAsync(new RefreshToken
         {
             UserId = existing.User.Id,
+            FamilyId = existing.FamilyId,
             Token = newRefreshValue,
             ExpiresAt = refreshExpiresAt
         }, ct);
@@ -200,7 +234,7 @@ public class AuthService : IAuthService
         if (existing is null || existing.IsRevoked)
             return false;
 
-        existing.Revoke();
+        existing.Revoke(reason: "Revoked by user");
         await _users.UpdateRefreshTokenAsync(existing, ct);
         await _uow.SaveChangesAsync(ct);
         return true;
@@ -221,6 +255,7 @@ public class AuthService : IAuthService
         await _users.AddRefreshTokenAsync(new RefreshToken
         {
             UserId = user.Id,
+            FamilyId = Guid.NewGuid(),
             Token = refreshValue,
             ExpiresAt = refreshExpiresAt
         }, ct);

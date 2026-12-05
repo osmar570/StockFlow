@@ -88,6 +88,14 @@ public class UserRepository : IUserRepository
     public Task<RefreshToken?> GetRefreshTokenAsync(string token, CancellationToken ct = default) =>
         _db.RefreshTokens.Include(t => t.User).FirstOrDefaultAsync(t => t.Token == token, ct);
 
+    public Task<List<RefreshToken>> ListActiveRefreshTokensByFamilyAsync(Guid familyId, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        return _db.RefreshTokens
+            .Where(t => t.FamilyId == familyId && t.RevokedAt == null && t.ExpiresAt > now)
+            .ToListAsync(ct);
+    }
+
     public async Task AddRefreshTokenAsync(RefreshToken refreshToken, CancellationToken ct = default) =>
         await _db.RefreshTokens.AddAsync(refreshToken, ct);
 

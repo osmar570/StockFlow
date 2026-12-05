@@ -219,6 +219,7 @@ Schema changes are managed via versioned Entity Framework Core 8 migrations appl
 1. `20261204205906_InitialCreate` — Initial schema (`Categories`, `Products`, `Orders`, `OrderItems`, `Users`, `RefreshTokens`, `OutboxMessages`, `EventLogs`, `StockAlerts`, `DashboardSnapshots`).
 2. `20261204221350_AddEcommerceCheckoutImagesAndSettings` — Adds `Products.ImageUrl`, `Products.ReservedQuantity`, checkout payment fields on `Orders` (`UserId`, `PaymentMethod`, `PaymentExpiresAt`, `PaidAt`, `PaymentReference`), and the `SystemSettings` table for runtime checkout timeout configuration.
 3. `20261205021213_AddConcurrencySequenceAndIdempotency` — Adds `Products.ConcurrencyStamp` optimistic concurrency token, PostgreSQL `order_number_seq` sequence for collision-free `OrderNumber` generation, and `IdempotencyRecords` table for `Idempotency-Key` replay protection.
+4. `20261205030000_AddRefreshTokenFamily` — Adds `RefreshTokens.FamilyId` (indexed, backfilled for existing rows) and `RefreshTokens.RevocationReason` to support refresh token reuse detection and full token-family revocation.
 
 ---
 
@@ -237,13 +238,14 @@ Services available as soon as the stack is healthy:
 - **Frontend (Storefront + Admin Portal):** http://localhost:3000
 - **Backend API & SignalR Hub:** http://localhost:5000 — Swagger at http://localhost:5000/swagger — Hub at `ws://localhost:5000/hubs/stockflow`
 - **Health Check:** http://localhost:5000/api/health
+- **S3 Object Storage (RustFS):** API at http://localhost:9000 — Console at http://localhost:9001 (`stockflow` / `stockflow123`)
 - **RabbitMQ Management UI:** http://localhost:15672 (`stockflow` / `stockflow`)
 - **PostgreSQL 16:** `localhost:5432` (`stockflow` / `stockflow` / db `stockflow`)
 
 Docker volumes configured in `docker-compose.yml`:
 - `stockflow-postgres-data` — PostgreSQL data persistence
 - `stockflow-rabbitmq-data` — RabbitMQ queues & metadata persistence
-- `stockflow-uploads` — Uploaded product images (`/app/uploads`)
+- `stockflow-s3-data` — S3-compatible object storage bucket (`stockflow-images`) for product images
 
 ### Demo Accounts / Contas de Demonstração
 
@@ -289,7 +291,7 @@ npm run dev
 | POST / PUT / DELETE | `/api/categories[/{id}]` | Admin | Manage categories (emits `category.*`, blocks delete if in use) |
 | GET | `/api/products` | Public | Paginated product catalog (`?search&category&categoryId&lowStockOnly&page&pageSize`) |
 | GET | `/api/products/{id}` | Public | Get product details (including `imageUrl`, `reservedQuantity`, `availableStock`) |
-| POST | `/api/products/upload-image` | Admin | Upload optional product image (JPG/PNG/WEBP/GIF, max 5 MB) |
+| POST | `/api/products/upload-image` | Admin | Upload optional product image validated via binary magic bytes (JPG/PNG/WEBP/GIF, max 5 MB) to S3/MinIO object storage |
 | POST / PUT / DELETE | `/api/products[/{id}]` | Admin | Manage products & images (emits `product.*` + `stock.low`) |
 | GET | `/api/checkout/config` | Public | Get available payment methods & current stock hold duration (minutes) |
 | POST | `/api/checkout/initiate` | Auth | Start checkout, hold stock until timer expires (`stock.reserved`, `checkout.initiated`) |
@@ -303,7 +305,7 @@ npm run dev
 | GET / PUT | `/api/settings/checkout` | Admin | View or update checkout stock hold timeout (`1–1440` minutes) |
 | GET | `/api/events` | Admin | Paginated RabbitMQ event audit stream (`?eventType&page&pageSize`) |
 | GET | `/api/alerts` | Admin | Stock alerts managed asynchronously via RabbitMQ (`?activeOnly=true\|false`) |
-| WS | `/hubs/stockflow` | Auth | SignalR real-time hub (`EventReceived`, `AlertUpdated`, `DashboardUpdated`) |
+| WS | `/hubs/stockflow` | Auth | Segmented SignalR hub (`Admins` group: `EventReceived`, `AlertUpdated`, `DashboardUpdated`; `User:{userId}` group: `OrderUpdated`) |
 
 ---
 
@@ -324,7 +326,8 @@ npm run typecheck
 - **Backend Linter:** Configured via `.editorconfig` and `Directory.Build.props` (`EnableNETAnalyzers`, `AnalysisLevel=8.0-recommended`, `EnforceCodeStyleInBuild`) and enforced in GitHub Actions CI (`dotnet format --verify-no-changes` + `dotnet build -warnaserror`).
 - **Frontend Linter:** Configured via `frontend/.oxlintrc.json` (157 rules across `react`, `typescript`, `oxc`, `import` including React 19 `rules-of-hooks` & `set-state-in-effect`) and enforced in CI (`npm run lint` with `--deny-warnings` + `npm run typecheck`).
 
-**73 xUnit tests** across 9 suites (**0 warnings, 0 errors**):
+**80 xUnit tests** across 10 suites (**0 warnings, 0 errors**):
+- **`SecurityHardeningTests` (7):** fail-fast `JwtSecretValidator` (empty, short < 32 bytes, dev placeholder rejected outside `Development`), removal of hardcoded `JwtTokenService` fallback, refresh token reuse detection revoking the full token family without affecting other user sessions, `ImageUploadValidator` binary magic-bytes validation & extension mismatch rejection, `S3ImageStorageService` public URL builder, and idempotent per-user SignalR order lifecycle notifications.
 - **`ConcurrencyAndIdempotencyTests` (5):** `Product.ConcurrencyStamp` token refresh on every mutation, optimistic `ConcurrencyConflictException` on stale stamp, `IdempotencyService` checkout replay without double stock hold, `409 Conflict` on key reuse with different payload, and per-user/endpoint isolation.
 - **`ProductTests` (7)** & **`DomainEventsAndEntitiesTests` (8):** stock deduction/restoration, reservation holds, low-stock flags, order totals and transitions, `Category`/`User`/`RefreshToken` invariants, and all domain events.
 - **`OrderServiceTests` (6)** & **`CategoryAndPaginationTests` (4):** order creation/cancellation stock integrity, duplicate SKU/category validation, category entity auto-creation/linking/delete guard, pagination & filtering across products/orders/events, and dashboard metrics aggregation.
@@ -357,11 +360,11 @@ npm run typecheck
 - [x] **API Idempotency (`Idempotency-Key`):** Added `IdempotencyRecords` + `IdempotencyService` supporting `Idempotency-Key` headers (with SHA-256 payload hash validation and `X-Idempotent-Replayed: true`) on `POST /api/checkout/initiate` and `POST /api/checkout/{orderId}/confirm-payment`, integrated end-to-end in the frontend.
 
 ### 2. Production Security / Segurança em Produção
-- [ ] **Segment SignalR broadcasts by role/user groups:** Replace `Clients.All.SendAsync(...)` in `StockFlowHub` with SignalR Groups (`Admins` for audit/alerts/admin dashboard, `User:{userId}` for customer order updates) so `Customer` users never receive administrative events.
-- [ ] **Rate Limiting & brute-force protection:** Enable ASP.NET Core `AddRateLimiter` (especially on `/api/auth/login` and `/api/auth/register`).
-- [ ] **Fail-fast secret validation on startup:** Remove hardcoded `Jwt:Secret` fallbacks outside `Development` and fail startup if the secret is missing or shorter than 32 bytes.
-- [ ] **Hardened image uploads & Object Storage:** Validate image *magic bytes* (binary signatures) in addition to file extensions, and store uploaded images in S3-compatible object storage (e.g., MinIO / AWS S3) instead of local container disk.
-- [ ] **Refresh Token Reuse Detection (Token Family Revocation):** When a previously rotated refresh token is reused, revoke the entire active token family for that user to mitigate session hijacking.
+- [x] **Segment SignalR broadcasts by role/user groups:** `StockFlowHub` assigns connections to `Admins` and `User:{userId}` groups on connect; `SignalRRealtimeNotifier` routes `EventReceived`/`AlertUpdated`/`DashboardUpdated` exclusively to `Admins` and scoped `OrderUpdated` notifications to `User:{userId}`.
+- [x] **Rate Limiting & brute-force protection:** Enabled ASP.NET Core `AddRateLimiter` with a strict per-IP `"auth"` policy (`10 req/min`, HTTP `429` + `Retry-After`) on `/api/auth/login`, `/api/auth/register`, and `/api/auth/refresh`, plus a global per-IP API limiter (`200 req/min`, `/api/health` exempt).
+- [x] **Fail-fast secret validation on startup:** Removed hardcoded `Jwt:Secret` fallbacks from `appsettings.json`, `Program.cs`, and `JwtTokenService`; `JwtSecretValidator` fails startup immediately if missing, shorter than 32 UTF-8 bytes, or using a development placeholder outside `Development`.
+- [x] **Hardened image uploads & Object Storage:** Added `ImageUploadValidator` verifying binary *magic bytes* (JPEG/PNG/GIF/WEBP) and extension parity, plus `IImageStorageService` backed by S3-compatible object storage (`AWSSDK.S3` + RustFS container in `docker-compose.yml`, compatible with AWS S3 / MinIO / R2, with local fallback).
+- [x] **Refresh Token Reuse Detection (Token Family Revocation):** Added `RefreshToken.FamilyId` + `RevocationReason` (EF Core Migration #4); presenting any already-revoked refresh token immediately revokes all active tokens in that session's family without impacting other logged-in devices.
 
 ### 3. Architecture, Messaging & Scale / Arquitetura, Mensageria e Escala
 - [ ] **Extract dedicated `StockFlow.Worker` host:** Decouple `OutboxPublisherWorker`, `RabbitMqConsumerWorker`, and `ReservationExpirationWorker` from `StockFlow.Api` so API and workers scale independently, and add a Redis backplane for SignalR horizontal scaling.

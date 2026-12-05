@@ -4,9 +4,18 @@ import type { EventLog, StockAlert } from '../types';
 
 export type RealtimeStatus = 'Connected' | 'Connecting' | 'Reconnecting' | 'Disconnected';
 
+export interface UserOrderNotification {
+  orderId: string;
+  orderNumber: string;
+  eventType: string;
+  summary: string;
+  occurredAt: string;
+}
+
 type EventListener = (event: EventLog) => void;
 type AlertListener = (alert: StockAlert) => void;
 type DashboardListener = () => void;
+type OrderUpdatedListener = (notification: UserOrderNotification) => void;
 type StatusListener = (status: RealtimeStatus) => void;
 
 class RealtimeClient {
@@ -15,6 +24,7 @@ class RealtimeClient {
   private eventListeners = new Set<EventListener>();
   private alertListeners = new Set<AlertListener>();
   private dashboardListeners = new Set<DashboardListener>();
+  private orderListeners = new Set<OrderUpdatedListener>();
   private statusListeners = new Set<StatusListener>();
 
   private setStatus(next: RealtimeStatus) {
@@ -49,6 +59,10 @@ class RealtimeClient {
 
     conn.on('DashboardUpdated', () => {
       this.dashboardListeners.forEach((fn) => fn());
+    });
+
+    conn.on('OrderUpdated', (notification: UserOrderNotification) => {
+      this.orderListeners.forEach((fn) => fn(notification));
     });
 
     conn.onreconnecting(() => this.setStatus('Reconnecting'));
@@ -90,6 +104,11 @@ class RealtimeClient {
   onDashboardUpdated(listener: DashboardListener): () => void {
     this.dashboardListeners.add(listener);
     return () => this.dashboardListeners.delete(listener);
+  }
+
+  onOrderUpdated(listener: OrderUpdatedListener): () => void {
+    this.orderListeners.add(listener);
+    return () => this.orderListeners.delete(listener);
   }
 
   onStatusChange(listener: StatusListener): () => void {

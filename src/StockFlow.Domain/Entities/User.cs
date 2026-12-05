@@ -33,25 +33,29 @@ public class User : AggregateRoot
     }
 }
 
-/// <summary>Persisted refresh token supporting token rotation and revocation.</summary>
+/// <summary>Persisted refresh token supporting token rotation, family tracking, and reuse detection.</summary>
 public class RefreshToken
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid UserId { get; set; }
     public User? User { get; set; }
+    public Guid FamilyId { get; set; } = Guid.NewGuid();
     public string Token { get; set; } = string.Empty;
     public DateTime ExpiresAt { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? RevokedAt { get; set; }
     public string? ReplacedByToken { get; set; }
+    public string? RevocationReason { get; set; }
 
     public bool IsExpired => DateTime.UtcNow >= ExpiresAt;
     public bool IsRevoked => RevokedAt is not null;
     public bool IsActive => !IsRevoked && !IsExpired;
 
-    public void Revoke(string? replacedByToken = null)
+    public void Revoke(string? replacedByToken = null, string? reason = null)
     {
         RevokedAt = DateTime.UtcNow;
         ReplacedByToken = replacedByToken;
+        if (!string.IsNullOrWhiteSpace(reason))
+            RevocationReason = reason;
     }
 }
